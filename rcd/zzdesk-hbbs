@@ -1,0 +1,68 @@
+#!/bin/sh
+
+# PROVIDE: zzdesk_hbbs
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+#
+# Add the following lines to /etc/rc.conf.local or /etc/rc.conf
+# to enable this service:
+#
+# zzdesk_hbbs_enable (bool):            Set to NO by default.
+#               Set it to YES to enable zzdesk_hbbs.
+# zzdesk_hbbs_ip (string):              Set IP address/hostname of relay server to use
+#               Defaults to "127.0.0.1", please replace with your server hostname/IP.
+# zzdesk_hbbs_args (string):            Set extra arguments to pass to zzdesk_hbbs
+#               Default is "-r ${zzdesk_hbbs_ip} -k _".
+# zzdesk_hbbs_user (string):            Set user that zzdesk_hbbs will run under
+#               Default is "root".
+# zzdesk_hbbs_group (string):           Set group that zzdesk_hbbs will run under
+#               Default is "wheel".
+
+. /etc/rc.subr
+
+name=zzdesk_hbbs
+desc="Rustdesk ID/Rendezvous Server"
+rcvar=zzdesk_hbbs_enable
+
+load_rc_config $name
+
+: ${zzdesk_hbbs_enable:=NO}
+: ${zzdesk_hbbs_ip:=127.0.0.1}
+: ${zzdesk_hbbs_args="-r ${zzdesk_hbbs_ip} -k _"}
+: ${zzdesk_hbbs_user:=zzdesk}
+: ${zzdesk_hbbs_group:=zzdesk}
+
+pidfile=/var/run/zzdesk_hbbs.pid
+command=/usr/sbin/daemon
+procname=/usr/local/sbin/hbbs
+zzdesk_hbbs_chdir=/var/db/zzdesk-server
+command_args="-p ${pidfile} -o /var/log/zzdesk-hbbs.log ${procname} ${zzdesk_hbbs_args}"
+## If you want the daemon to do its log over syslog, comment out the above line and remove the comment from the below replacement
+#command_args="-p ${pidfile} -T ${name} ${procname} ${zzdesk_hbbs_args}"
+
+start_precmd=zzdesk_hbbs_startprecmd
+
+zzdesk_hbbs_startprecmd()
+{
+    if [ -e ${pidfile} ]; then
+        chown ${zzdesk_hbbs_user}:${zzdesk_hbbs_group} ${pidfile};
+    else
+        install -o ${zzdesk_hbbs_user} -g ${zzdesk_hbbs_group} /dev/null ${pidfile};
+    fi
+    if [ -e ${zzdesk_hbbs_chdir} ]; then
+        chown -R ${zzdesk_hbbs_user}:${zzdesk_hbbs_group} ${zzdesk_hbbs_chdir};
+        chmod -R 770 ${zzdesk_hbbs_chdir};
+    else
+        mkdir -m 770 ${zzdesk_hbbs_chdir};
+        chown ${zzdesk_hbbs_user}:${zzdesk_hbbs_group} ${zzdesk_hbbs_chdir};
+    fi
+    if [ -e /var/log/zzdesk-hbbs.log ]; then
+        chown -R ${zzdesk_hbbs_user}:${zzdesk_hbbs_group} /var/log/zzdesk-hbbs.log;
+        chmod 660 /var/log/zzdesk-hbbs.log;
+    else
+        install -o ${zzdesk_hbbs_user} -g ${zzdesk_hbbs_group} /dev/null /var/log/zzdesk-hbbs.log;
+        chmod 660 /var/log/zzdesk-hbbs.log;
+    fi
+}
+
+run_rc_command "$1"
