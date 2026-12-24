@@ -118,8 +118,10 @@ const CHARS: &[char] = &[
 ];
 
 pub const RENDEZVOUS_SERVERS: &[&str] = &["101.132.158.66"];
-// Empty: the server runs in key-less mode, so no client key is required.
-pub const RS_PUB_KEY: &str = "";
+// Fixed public key, mirroring the upstream default. Server-side key handling is
+// controlled by the -k argument at runtime; this constant only affects the built-in
+// public key embedded in clients, kept consistent with the client build.
+pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
 
 pub const RENDEZVOUS_PORT: i32 = 21116;
 pub const RELAY_PORT: i32 = 21117;
