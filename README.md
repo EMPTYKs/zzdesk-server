@@ -1,44 +1,49 @@
-# ZZDesk Server Program
+# ZZDesk 服务端（Server）
 
-[**Configuration & environment variables**](docs/environment-variables.md)
+> 自建你的 ZZDesk 服务器，免费且开源。
 
-Self-host your own ZZDesk server, it is free and open source.
+ZZDesk 服务端包含 ID/中继服务器，用于自托管远程桌面服务：
 
-## How to build manually
+- **hbbs** — ZZDesk 的 ID/rendezvous（会合）服务器
+- **hbbr** — ZZDesk 的中继（relay）服务器
+- **zzdesk-utils** — ZZDesk 命令行工具
+
+[**配置与环境变量文档**](docs/environment-variables.md)
+
+---
+
+## 手动构建
 
 ```bash
 cargo build --release
 ```
 
-Three executables will be generated in target/release.
+构建完成后，会在 `target/release` 目录下生成三个可执行文件：
 
-- hbbs - ZZDesk ID/Rendezvous server
-- hbbr - ZZDesk relay server
-- zzdesk-utils - ZZDesk CLI utilities
+- `hbbs` — ZZDesk ID/会合服务器
+- `hbbr` — ZZDesk 中继服务器
+- `zzdesk-utils` — ZZDesk 命令行工具
 
-You can find updated binaries on the [Releases](https://github.com/rustdesk/rustdesk-server/releases) page.
+---
 
-## Configuration
+## 配置
 
-`hbbs` and `hbbr` can be configured with command-line flags, environment
-variables, or an `.env` / config file. Run `hbbs --help` or `hbbr --help` to see
-the available flags.
+`hbbs` 与 `hbbr` 可以通过命令行参数、环境变量或 `.env` / 配置文件进行配置。运行 `hbbs --help` 或 `hbbr --help` 查看全部可用参数。
 
-The most common options:
+### 常用配置项
 
-| Option | Flag | Env var | Applies to | Purpose |
+| 配置项 | 参数 | 环境变量 | 适用对象 | 说明 |
 | --- | --- | --- | --- | --- |
-| Key | `-k` | `KEY` | hbbs, hbbr | `hbbs` loads/generates one by default |
-| Bind address | `-b` | `BIND` | hbbs, hbbr | Local IP address to listen on (default: all interfaces; requires 1.1.17+) |
-| Port | `-p` | `PORT` | hbbs, hbbr | Listening port (hbbs `21116`, hbbr `21117`) |
-| Relay servers | `-r` | `RELAY-SERVERS` | hbbs | Override when the relay uses a different address or a non-standard port |
-| Force relay | — | `ALWAYS_USE_RELAY` | hbbs | `Y` disables direct connections |
-| Log level | — | `RUST_LOG` | hbbs, hbbr | e.g. `debug` (default `info`) |
+| Key | `-k` | `KEY` | hbbs、hbbr | `hbbs` 默认自动加载/生成一个 |
+| 监听地址 | `-b` | `BIND` | hbbs、hbbr | 本地监听 IP 地址（默认所有网卡；需 1.1.17+） |
+| 端口 | `-p` | `PORT` | hbbs、hbbr | 监听端口（hbbs `21116`，hbbr `21117`） |
+| 中继服务器 | `-r` | `RELAY-SERVERS` | hbbs | 中继使用不同地址或非标准端口时覆盖 |
+| 强制中继 | — | `ALWAYS_USE_RELAY` | hbbs | `Y` 表示禁用直连 |
+| 日志级别 | — | `RUST_LOG` | hbbs、hbbr | 例如 `debug`（默认 `info`） |
 
-See **[docs/environment-variables.md](docs/environment-variables.md)** for the
-full list of variables, the file/flag/env precedence rules, database and relay
-bandwidth tuning, Docker image variables, and examples.
+完整的变量列表、文件/参数/环境变量优先级、数据库与中继带宽调优、Docker 镜像变量及示例，请参阅 **[docs/environment-variables.md](docs/environment-variables.md)**。
 
-## Installation
+---
 
+## 安装
 
