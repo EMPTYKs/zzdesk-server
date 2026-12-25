@@ -75,7 +75,7 @@ services:
   hbbs:
     image: zzdesk-server:1.0.1
     container_name: rustdesk-hbbs
-    command: ["hbbs", "-r", "101.132.158.66:21117", "-k", "_"]
+    command: ["hbbs", "-r", "101.132.158.66:31117", "-k", "_"]
     volumes:
       - ./data:/root
     network_mode: host
@@ -110,11 +110,11 @@ host 网络模式，端口与现有一致（Alibaba Cloud 安全组应已放行�
 
 | 端口 | 协议 | 用途 |
 |---|---|---|
-| 21115 | TCP | hbbs NAT 类型测试 |
-| 21116 | TCP+UDP | hbbs 主端口 |
-| 21117 | TCP | hbbr 中继 |
-| 21118 | TCP | hbbs WebSocket |
-| 21119 | TCP | hbbr WebSocket |
+| 31115 | TCP | hbbs NAT 类型测试 |
+| 31116 | TCP+UDP | hbbs 主端口 |
+| 31117 | TCP | hbbr 中继 |
+| 31118 | TCP | hbbs WebSocket |
+| 31119 | TCP | hbbr WebSocket |
 
 ## 4. 复用组件
 
@@ -138,7 +138,7 @@ host 网络模式，端口与现有一致（Alibaba Cloud 安全组应已放行�
 ## 6. 验证方式
 
 1. **服务健康**：`docker ps` 显示 `rustdesk-hbbs`/`rustdesk-hbbr` `Up`，无重启循环；`docker logs` 无 panic。
-2. **端口监听**：`ss -lntup | grep 2111` 显示 21115/21116(TCP+UDP)/21117/21118/21119 均在监听。
+2. **端口监听**：`ss -lntup | grep 2111` 显示 31115/31116(TCP+UDP)/31117/31118/31119 均在监听。
 3. **密钥未变**：`ls -la /opt/rustdesk/data/id_ed25519*` 时间戳无变化；客户端无需重新配置密钥即可连接。
 4. **数据库未变**：`/opt/rustdesk/data/db_v2.sqlite3` 时间戳无变化。
 5. **功能验证**：使用 ZZDesk 客户端连接 101 服务器，验证 ID 注册、直连/中继连接、远控画面正常。

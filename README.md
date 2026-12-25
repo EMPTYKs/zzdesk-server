@@ -36,7 +36,7 @@ cargo build --release
 | --- | --- | --- | --- | --- |
 | Key | `-k` | `KEY` | hbbs、hbbr | `hbbs` 默认自动加载/生成一个 |
 | 监听地址 | `-b` | `BIND` | hbbs、hbbr | 本地监听 IP 地址（默认所有网卡；需 1.1.17+） |
-| 端口 | `-p` | `PORT` | hbbs、hbbr | 监听端口（hbbs `21116`，hbbr `21117`） |
+| 端口 | `-p` | `PORT` | hbbs、hbbr | 监听端口（hbbs `31116`，hbbr `31117`） |
 | 中继服务器 | `-r` | `RELAY-SERVERS` | hbbs | 中继使用不同地址或非标准端口时覆盖 |
 | 强制中继 | — | `ALWAYS_USE_RELAY` | hbbs | `Y` 表示禁用直连 |
 | 日志级别 | — | `RUST_LOG` | hbbs、hbbr | 例如 `debug`（默认 `info`） |

@@ -515,7 +515,7 @@ mod tests {
             Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         ] {
-            assert_eq!(console_addr(bind_addr, 21117), None);
+            assert_eq!(console_addr(bind_addr, 31117), None);
         }
         for bind_addr in [
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
@@ -523,8 +523,8 @@ mod tests {
             Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
         ] {
             assert_eq!(
-                console_addr(bind_addr, 21117),
-                Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 21117))
+                console_addr(bind_addr, 31117),
+                Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 31117))
             );
         }
     }
