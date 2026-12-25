@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "hbbs"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "async-speed-limit",
  "async-trait",

@@ -1,0 +1,33 @@
+# ZZDesk 服务端通用部署示例（s6 一体化镜像：一个容器同时运行 hbbs + hbbr）
+#
+# 使用前：
+#   1. 把下面 RELAY 中的 YOUR_SERVER_IP 替换为你服务器的公网 IP 或域名（端口固定 31117）
+#   2. 在防火墙/安全组入方向放行端口：
+#        31115/tcp、31116/tcp、31116/udp、31117/tcp、31118/tcp、31119/tcp
+#   3. 启动：docker compose -f docker-compose.example.yml up -d
+#
+# 镜像由 GitHub Actions 在推送版本 tag 时自动构建并发布到 GHCR：
+#   ghcr.io/emptyks/zzdesk-server-s6:latest   s6 一体化镜像（本示例，推荐）
+#   ghcr.io/emptyks/zzdesk-server:latest      classic 极简镜像（需 hbbs、hbbr 两个容器）
+services:
+  zzdesk-server:
+    image: ghcr.io/emptyks/zzdesk-server-s6:latest
+    container_name: zzdesk-server
+    environment:
+      - RELAY=YOUR_SERVER_IP:31117
+      - RUST_LOG=info
+      # 可选：使用已有的密钥对（必须同时提供 KEY_PUB 和 KEY_PRIV）
+      # - KEY_PUB=<id_ed25519.pub 内容>
+      # - KEY_PRIV=<id_ed25519 内容>
+      # 可选：给 hbbs/hbbr 追加 -k _，从 /data 加载密钥对并启用校验
+      # - ENCRYPTED_ONLY=1
+    ports:
+      - "31115:31115"
+      - "31116:31116"
+      - "31116:31116/udp"
+      - "31117:31117"
+      - "31118:31118"
+      - "31119:31119"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
