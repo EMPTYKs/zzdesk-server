@@ -1,147 +1,130 @@
-# ZZDesk 服务端（Server）
+# ZZDesk Server
 
-> 自建你的 ZZDesk 服务器，免费且开源。
+ZZDesk Server 为自建远程桌面提供设备注册、连接协调和流量中继。两台设备通过 ID 建立连接时，服务端会协助它们尝试直连。直连失败时，会话可通过中继服务器转发。
 
-ZZDesk 服务端包含 ID/中继服务器，用于自托管远程桌面服务：
+[快速部署](#快速部署) · [端口与防火墙](#端口与防火墙) · [客户端配置](#客户端配置) · [运行维护](#运行维护) · [源码构建](#源码构建) · [发布与升级](docs/plan_deploy_release.md)
 
-- **hbbs** — ZZDesk 的 ID/rendezvous（会合）服务器
-- **hbbr** — ZZDesk 的中继（relay）服务器
-- **zzdesk-utils** — ZZDesk 命令行工具
+| 组件 | 职责 |
+| --- | --- |
+| `hbbs` | 注册设备 ID，协调连接，向客户端提供中继地址 |
+| `hbbr` | 在需要中继时转发会话流量 |
+| `zzdesk-utils` | 提供密钥对校验等命令行工具 |
 
-[**配置与环境变量文档**](docs/environment-variables.md)
+## 快速部署
 
----
+以下示例使用 Linux、Docker Compose 和 [s6 一体化模板](docker-compose.example.yml)。一个容器同时运行 ID 服务和中继服务。请准备一个两端设备都能访问的服务器地址，并按下表配置防火墙和云安全组。
 
-## 手动构建
+### 1. 准备配置
 
-```bash
-cargo build --release
-```
-
-构建完成后，会在 `target/release` 目录下生成三个可执行文件：
-
-- `hbbs` — ZZDesk ID/会合服务器
-- `hbbr` — ZZDesk 中继服务器
-- `zzdesk-utils` — ZZDesk 命令行工具
-
----
-
-## Docker 镜像部署（GHCR）
-
-镜像由 GitHub Actions 在推送版本 tag（如 `v1.0.2`）时自动构建并发布到 GitHub Container Registry，多架构支持 `linux/amd64`、`linux/arm64`、`linux/arm/v7`（s6 镜像另含 `linux/386`）：
-
-- `ghcr.io/emptyks/zzdesk-server-s6` — **推荐**，s6 一体化镜像，一个容器同时运行 `hbbs` + `hbbr`
-- `ghcr.io/emptyks/zzdesk-server` — classic 极简镜像（scratch），`hbbs`、`hbbr` 需分别运行两个容器
-
-> 若 GHCR 包为私有，需要先 `docker login ghcr.io`；设为 Public 后任何人可直接 `docker pull`。
-
-### 方式一：s6 一体化镜像（推荐）
-
-1. 复制 `docker-compose.example.yml`，把 `RELAY` 中的 `YOUR_SERVER_IP` 改成你服务器的公网 IP 或域名（端口固定 `31117`）。
-2. 启动：
+在仓库根目录执行以下命令。示例将部署文件放在独立目录，方便升级和备份。
 
 ```bash
-docker compose -f docker-compose.example.yml up -d
+mkdir -p ~/zzdesk-server/data
+cp docker-compose.example.yml ~/zzdesk-server/compose.yml
+cd ~/zzdesk-server
+chmod 700 data
 ```
 
-或不用 compose 直接运行：
+编辑 `compose.yml`，将 `RELAY=YOUR_SERVER_IP:31117` 改为实际中继地址，例如 `RELAY=relay.example.com:31117`。如果两项服务共用一台服务器，填写该服务器的域名或 IP。公网访问时，使用客户端可访问的公网地址。
+
+### 2. 启动并检查
 
 ```bash
-docker run -d --name zzdesk-server \
-  -e RELAY=YOUR_SERVER_IP:31117 \
-  -e RUST_LOG=info \
-  -p 31115:31115 \
-  -p 31116:31116 \
-  -p 31116:31116/udp \
-  -p 31117:31117 \
-  -p 31118:31118 \
-  -p 31119:31119 \
-  -v ./data:/data \
-  --restart unless-stopped \
-  ghcr.io/emptyks/zzdesk-server-s6:latest
+docker compose config -q
+docker compose up -d
+docker compose ps
+docker compose logs --tail=80
 ```
 
-### 方式二：classic 双容器镜像
+确认容器持续运行，日志中能看到两个服务的监听端口。若镜像包为私有，请先通过 `docker login ghcr.io` 登录有拉取权限的账户。
 
-```yaml
-services:
-  hbbs:
-    image: ghcr.io/emptyks/zzdesk-server:latest
-    container_name: zzdesk-hbbs
-    command: hbbs -r YOUR_SERVER_IP:31117
-    ports:
-      - "31115:31115"
-      - "31116:31116"
-      - "31116:31116/udp"
-      - "31118:31118"
-    volumes:
-      - ./data:/root
-    depends_on:
-      - hbbr
-    restart: unless-stopped
+### 3. 获取公钥
 
-  hbbr:
-    image: ghcr.io/emptyks/zzdesk-server:latest
-    container_name: zzdesk-hbbr
-    command: hbbr
-    ports:
-      - "31117:31117"
-      - "31119:31119"
-    volumes:
-      - ./data:/root
-    restart: unless-stopped
+默认配置下，首次启动时 `hbbs` 会在数据目录生成密钥对。查看公钥并复制完整内容。
+
+```bash
+sudo cat ./data/id_ed25519.pub
 ```
 
-### 端口与防火墙
+将公钥提供给客户端用户。私钥 `id_ed25519` 仅保存在服务器和受保护的备份中。已有密钥对时，可在首次启动前将两个文件放入 `data/`，或按[配置参考](docs/environment-variables.md)使用 Docker secrets。
 
-| 端口 | 协议 | 服务 | 说明 |
+## 端口与防火墙
+
+| 端口 | 协议 | 服务 | 用途 |
 | --- | --- | --- | --- |
-| 31115 | TCP | hbbs | NAT 类型测试 |
-| 31116 | TCP + UDP | hbbs | ID 注册 / 打洞（UDP 必须放行） |
-| 31117 | TCP | hbbr | 中继 |
-| 31118 | TCP | hbbs | WebSocket rendezvous |
+| 31115 | TCP | hbbs | NAT 类型检测 |
+| 31116 | TCP、UDP | hbbs | ID 注册、连接协调和打洞 |
+| 31117 | TCP | hbbr | 会话中继 |
+| 31118 | TCP | hbbs | WebSocket 连接协调 |
 | 31119 | TCP | hbbr | WebSocket 中继 |
 
-### 密钥说明
+原生客户端使用前三项。使用 WebSocket 时还需开放后两项。服务器位于路由器后方时，按相同协议配置端口转发。特别检查 `31116/udp`，TCP 连通性测试只能验证同端口的 TCP 服务。
 
-- 首次启动会在数据目录（s6 镜像 `/data`，classic 镜像 `/root`）自动生成 `id_ed25519`（私钥）与 `id_ed25519.pub`（公钥）。
-- 客户端连接自建服务器时需要配置与服务端匹配的 Key：
-  - 读取 `data/id_ed25519.pub` 的内容，填入客户端设置中的 Key / 公钥；
-  - 或通过 s6 镜像的 `KEY_PUB` / `KEY_PRIV` 环境变量提供自己的密钥对（必须同时提供）；
-  - 若客户端未填 Key，会使用内置默认公钥，此时服务端需使用与之配对的密钥对。
-- `ENCRYPTED_ONLY=1`（s6 镜像）会给 hbbs、hbbr 追加 `-k _`，从数据目录加载密钥对并启用校验。
+## 客户端配置
 
-### 发布新镜像
+在两台 ZZDesk 设备上打开「设置 → 网络 → ID/中继服务器」，填写同一套配置。
 
-推送版本 tag 即触发 CI 构建并发布（无需配置任何 Secrets，使用内置 `GITHUB_TOKEN`）：
+| 字段 | 示例 | 填写规则 |
+| --- | --- | --- |
+| ID 服务器 | `id.example.com:31116` | 填写实际的 hbbs 地址 |
+| 中继服务器 | `relay.example.com:31117` | 填写实际的 hbbr 地址，与 `RELAY` 一致 |
+| Key | `id_ed25519.pub` 的内容 | 粘贴完整公钥，避免多余空格 |
+
+保存后，确认两台设备均已就绪。在控制端输入对方 ID，完成授权并检查远程画面。再用强制中继方式建立一次连接，在服务端日志中核对中继活动。
+
+## 运行维护
+
+在包含 `compose.yml` 的目录执行下列命令。
+
+| 操作 | 命令 |
+| --- | --- |
+| 查看状态 | `docker compose ps` |
+| 跟踪日志 | `docker compose logs -f --tail=100` |
+| 应用配置修改 | `docker compose up -d` |
+| 停止服务 | `docker compose stop` |
+| 恢复服务 | `docker compose start` |
+
+默认数据目录为宿主机的 `./data`，在 s6 容器中挂载到 `/data`。升级前安排维护窗口，停止服务并备份整个目录，包括数据库、密钥及配置。详细步骤见[发布、升级与回滚](docs/plan_deploy_release.md)。
+
+### 常用配置
+
+| 配置项 | 用途 |
+| --- | --- |
+| `RELAY` | s6 镜像传给 `hbbs -r` 的中继地址 |
+| `ENCRYPTED_ONLY=1` | s6 为两个服务追加 `-k _`，启用中继密钥校验 |
+| `ALWAYS_USE_RELAY=Y` | 由 hbbs 强制会话使用中继，会增加服务器带宽消耗 |
+| `RUST_LOG=info` | 设置日志级别，需在进程启动前设置 |
+| `DB_URL` | hbbs 的 SQLite 数据库路径，默认 `./db_v2.sqlite3` |
+
+默认情况下，hbbs 加载或生成密钥对，hbbr 的密钥校验默认关闭。双容器部署需要校验中继密钥时，为 hbbr 指定 `-k _` 并让两项服务读取同一套密钥。完整参数、优先级和带宽限制见[配置与环境变量](docs/environment-variables.md)。
+
+### 常见问题
+
+- **设备离线**时，检查 ID 地址、`31116/tcp` 和 `31116/udp` 是否可达，核对两端公钥。
+- **直连正常但中继失败**时，检查 `RELAY` 是否指向客户端可访问的地址，并核对 `31117/tcp` 和 hbbr 日志。
+- **重建后提示密钥不匹配**时，检查数据卷挂载路径，确认当前公钥与部署前的备份一致。
+- **容器反复重启**时，检查端口占用、目录权限和密钥文件是否成对存在。
+
+## 源码构建
+
+安装 Rust 稳定版工具链和平台所需的编译工具，在仓库根目录执行以下命令。
 
 ```bash
-git tag v1.0.2
-git push origin v1.0.2
+cargo build --release --locked
+cargo test --locked
 ```
 
-发布完成后，在 GitHub 仓库的 Packages 页面确认 `zzdesk-server-s6` / `zzdesk-server` 的可见性（供他人直接拉取需设为 Public）。
+构建产物位于 `target/release/`。在 Linux 上可用 `./target/release/hbbs --help` 和 `./target/release/hbbr --help` 查看参数。两项服务的工作目录决定默认数据库和密钥文件的位置。
 
----
+## 镜像与发布
 
-## 配置
+| 镜像 | 部署方式 |
+| --- | --- |
+| `ghcr.io/emptyks/zzdesk-server-s6` | 单容器，数据目录 `/data` |
+| `ghcr.io/emptyks/zzdesk-server` | 两个容器分别运行 `hbbs` 和 `hbbr`，共享数据目录 `/root` |
 
-`hbbs` 与 `hbbr` 可以通过命令行参数、环境变量或 `.env` / 配置文件进行配置。运行 `hbbs --help` 或 `hbbr --help` 查看全部可用参数。
+[构建工作流](.github/workflows/build.yaml) 在推送版本标签时构建二进制文件并向 GHCR 发布镜像。两种镜像均支持 Linux amd64、arm64 和 arm/v7，s6 还支持 386。双容器示例和版本切换步骤见[发布指南](docs/plan_deploy_release.md)。
 
-### 常用配置项
+## 许可与反馈
 
-| 配置项 | 参数 | 环境变量 | 适用对象 | 说明 |
-| --- | --- | --- | --- | --- |
-| Key | `-k` | `KEY` | hbbs、hbbr | `hbbs` 默认自动加载/生成一个 |
-| 监听地址 | `-b` | `BIND` | hbbs、hbbr | 本地监听 IP 地址（默认所有网卡；需 1.1.17+） |
-| 端口 | `-p` | `PORT` | hbbs、hbbr | 监听端口（hbbs `31116`，hbbr `31117`） |
-| 中继服务器 | `-r` | `RELAY-SERVERS` | hbbs | 中继使用不同地址或非标准端口时覆盖 |
-| 强制中继 | — | `ALWAYS_USE_RELAY` | hbbs | `Y` 表示禁用直连 |
-| 日志级别 | — | `RUST_LOG` | hbbs、hbbr | 例如 `debug`（默认 `info`） |
-
-完整的变量列表、文件/参数/环境变量优先级、数据库与中继带宽调优、Docker 镜像变量及示例，请参阅 **[docs/environment-variables.md](docs/environment-variables.md)**。
-
----
-
-## 安装
-
+ZZDesk Server 采用 GNU Affero General Public License v3.0（AGPL-3.0），详见 [LICENSE](LICENSE)。问题反馈请提交至 [GitHub Issues](https://github.com/EMPTYKs/zzdesk-server/issues)，附上版本、部署方式及脱敏后的日志。

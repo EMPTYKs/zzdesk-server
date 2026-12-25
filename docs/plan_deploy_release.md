@@ -1,145 +1,98 @@
-# Plan: 打包正式版并部署到 101 服务器
+# ZZDesk Server 发布、升级与回滚
 
-## 1. Context
+本指南适用于通过 GitHub Actions 发布镜像，以及使用 Docker Compose 管理的 ZZDesk 服务。首次部署请先阅读[服务端指南](../README.md)。
 
-**背景**：ZZDesk 服务端（fork 自 rustdesk-server）需要将当前源码打包为正式版部署到 101 服务器（101.132.158.66）。
+## 发布版本
 
-**目标**：
+1. 核对 [Cargo.toml](../Cargo.toml) 中的版本号和本次变更，运行 `cargo test --locked` 和 `cargo build --release --locked`。
+2. 确认待发布提交和标签名称。下例以 `v1.0.2` 为例，请替换为本次尚未使用的版本号。
 
-- 构建 `hbbs` / `hbbr` / `zzdesk-utils` 三个 Linux 二进制（x86_64-unknown-linux-musl 静态链接，可放入 scratch 镜像）。
-- 部署到 101 服务器，复用现有 `/opt/rustdesk` 部署（host 网络 + `./data:/root` 数据卷 + 现有 `id_ed25519` 密钥对），尽量不破坏正在运行的连接。
+   ```bash
+   git tag -a v1.0.2 -m "ZZDesk Server v1.0.2"
+   git push origin refs/tags/v1.0.2
+   ```
 
-**关键现状**：
+3. 在 [Actions](https://github.com/EMPTYKs/zzdesk-server/actions) 中检查 [build 工作流](../.github/workflows/build.yaml)。Linux amd64 构建产物 `binaries-linux-amd64` 包含 `hbbs`、`hbbr` 和 `zzdesk-utils`。
+4. 核对 GHCR 上的两个镜像及其架构清单。工作流使用内置 `GITHUB_TOKEN` 和 `packages: write` 权限发布版本标签、主版本标签和 `latest`。
 
-| 项 | 现状 |
-|---|---|
-| 本地环境 | Windows，仅 `x86_64-pc-windows-msvc` 工具链，无 Docker / zig / WSL |
-| 101 服务器 | Alibaba Cloud Linux 3 x86_64，**无 cargo/rustc**，有 Docker Buildx v0.14，内存 1.8G+2G swap，2 核 |
-| 现有部署 | `/opt/rustdesk/compose.yml`：`rustdesk-hbbs`/`rustdesk-hbbr` 容器（官方 rustdesk 镜像，5 个月前构建），`network_mode: host`，`-k _`，数据卷内有 `id_ed25519` 密钥对 + `db_v2.sqlite3` |
-| GitHub 仓库 | `EMPTYKs/zzdesk-server`（私有），有 CI workflow，**未配置任何 Secrets**（Docker 推送步骤无法运行，build job 不受影响） |
-| 未提交改动 | `libs/hbb_common/src/config.rs` 中 `RS_PUB_KEY` 已改为空字符串（keyless 模式），尚未部署 |
+   ```bash
+   docker buildx imagetools inspect ghcr.io/emptyks/zzdesk-server-s6:v1.0.2
+   docker buildx imagetools inspect ghcr.io/emptyks/zzdesk-server:v1.0.2
+   ```
 
-## 2. 涉及文件清单
+生产环境建议固定版本标签或镜像摘要，便于确定回滚目标。
 
-### 新建文件
+## 双容器部署示例
 
-- `docs/plan_deploy_release.md` — 本计划文件
-
-### 修改文件
-
-- `libs/hbb_common/src/config.rs` — `RS_PUB_KEY` 置空（已改，待提交）
-- `docker-classic/Dockerfile` — 无需改动（scratch 镜像，只 COPY hbbs/hbbr）
-
-### 服务器端操作（不改仓库）
-
-- `/opt/rustdesk/compose.yml` — 将 `image` 替换为本地构建镜像 `zzdesk-server:1.0.1`
-- 服务器 `/opt/rustdesk/data/` 数据卷 — 保留（密钥、数据库不动）
-
-## 3. 详细设计
-
-### 3.1 构建流程（GitHub Actions）
-
-1. 提交代码并打 tag（`v1.0.1`，匹配 CI tag 规则 `v[0-9]+.[0-9]+.[0-9]+`）。
-2. 触发 `.github/workflows/build.yaml` 的 `build` job：
-   - runner：ubuntu-22.04
-   - target：`x86_64-unknown-linux-musl`
-   - 命令：`cargo build --release --all-features --target=x86_64-unknown-linux-musl`（use-cross）
-   - 产物：`target/x86_64-unknown-linux-musl/release/{hbbs,hbbr,zzdesk-utils}`
-   - artifact 名：`binaries-linux-amd64`
-3. 通过 GitHub API 下载 artifact。
-
-> **注意**：CI 的 `docker` / `docker-manifest` / `docker-classic` job 因缺少 Docker Hub Secrets 会失败，可忽略，不影响 build job 产物。
-
-### 3.2 镜像构建（服务器上执行）
-
-用 `docker-classic/Dockerfile`（scratch）构建本地镜像：
-
-```dockerfile
-FROM scratch
-COPY hbbs /usr/bin/hbbs
-COPY hbbr /usr/bin/hbbr
-WORKDIR /root
-ENV HOME=/root
-```
-
-```bash
-docker buildx build -t zzdesk-server:1.0.1 .
-```
-
-### 3.3 部署（替换容器，保留数据卷）
-
-当前 compose.yml 使用的 image 为官方 rustdesk 镜像；替换为 `zzdesk-server:1.0.1`，其余不变：
+使用 classic 镜像时，两个服务共享 `./data`。下例使用默认端口和密钥文件模式。将 `relay.example.com` 替换为客户端可访问的中继地址，并按需替换镜像版本。
 
 ```yaml
 services:
   hbbs:
-    image: zzdesk-server:1.0.1
-    container_name: rustdesk-hbbs
-    command: ["hbbs", "-r", "101.132.158.66:31117", "-k", "_"]
+    image: ghcr.io/emptyks/zzdesk-server:v1.0.2
+    command: ["hbbs", "-r", "relay.example.com:31117", "-k", "_"]
+    ports:
+      - "31115:31115"
+      - "31116:31116"
+      - "31116:31116/udp"
+      - "31118:31118"
     volumes:
       - ./data:/root
-    network_mode: host
-    depends_on:
-      - hbbr
     restart: unless-stopped
   hbbr:
-    image: zzdesk-server:1.0.1
-    container_name: rustdesk-hbbr
+    image: ghcr.io/emptyks/zzdesk-server:v1.0.2
     command: ["hbbr", "-k", "_"]
+    ports:
+      - "31117:31117"
+      - "31119:31119"
     volumes:
       - ./data:/root
-    network_mode: host
     restart: unless-stopped
 ```
 
-替换步骤（先起 hbbr 再 hbbs，尽量缩短中断）：
+首次启动时，先运行 `docker compose up -d hbbs`，确认 `data/id_ed25519.pub` 已生成，再运行 `docker compose up -d hbbr`。这样两项服务会使用同一套密钥。已有部署请沿用当前的密钥配置和数据卷路径。
+
+## 升级现有部署
+
+以下命令以 `compose.yml` 和 `./data` 为例。若使用其他文件名或挂载路径，先替换对应路径。重建容器会中断正在使用的中继会话，请安排维护窗口。
+
+1. 在部署目录记录当前镜像和配置。若使用 `latest`，先记录实际镜像摘要，确保旧版本仍可用。
+
+   ```bash
+   docker compose images
+   docker compose ps
+   cp compose.yml compose.yml.pre-upgrade
+   ```
+
+2. 修改 `compose.yml` 中的镜像版本。双容器部署应同时更新两个服务。先校验配置并拉取镜像。
+
+   ```bash
+   docker compose config -q
+   docker compose pull
+   ```
+
+3. 停止服务并备份数据。确认备份成功后再启动新版本。
+
+   ```bash
+   docker compose stop
+   sudo tar -czf "zzdesk-data-$(date +%Y%m%d-%H%M%S).tar.gz" data
+   docker compose up -d
+   docker compose ps
+   docker compose logs --tail=100
+   ```
+
+4. 检查两项服务的监听端口和中继地址。使用原有客户端验证 ID 注册、直连和强制中继，确认远程画面和输入正常。
+
+## 回滚
+
+先确认旧版本能读取当前数据库。若新版本修改了数据库结构，先停止服务并保留当前数据副本，再从升级前备份恢复到独立目录。恢复旧数据会丢失备份之后的写入。
+
+使用升级前的配置，将镜像固定为之前记录的版本或摘要。核对挂载路径和密钥配置后，重新创建容器。
 
 ```bash
-docker compose pull   # 不需要
-docker compose up -d --force-recreate hbbr
-docker compose up -d --force-recreate hbbs
+docker compose -f compose.yml.pre-upgrade config -q
+docker compose -f compose.yml.pre-upgrade up -d --force-recreate
+docker compose -f compose.yml.pre-upgrade ps
 ```
 
-**密钥兼容性**：新 hbbs 以 `-k _` 启动，会加载 `/root/id_ed25519`（已有），不重新生成；客户端连接密钥保持不变。
-
-**数据库兼容性**：服务器 `/opt/rustdesk/data/db_v2.sqlite3` 保留；新源码 schema 与之兼容（本地仓库根目录的 `db_v2.sqlite3` 与服务器上为同源）。
-
-### 3.4 端口与防火墙
-
-host 网络模式，端口与现有一致（Alibaba Cloud 安全组应已放行）：
-
-| 端口 | 协议 | 用途 |
-|---|---|---|
-| 31115 | TCP | hbbs NAT 类型测试 |
-| 31116 | TCP+UDP | hbbs 主端口 |
-| 31117 | TCP | hbbr 中继 |
-| 31118 | TCP | hbbs WebSocket |
-| 31119 | TCP | hbbr WebSocket |
-
-## 4. 复用组件
-
-- `.github/workflows/build.yaml` — 复用现有 CI 构建流程，无需新增 workflow。
-- `docker-classic/Dockerfile` — 复用现有 scratch 镜像定义。
-- 服务器 `/opt/rustdesk/compose.yml` — 复用现有部署结构，仅替换 image。
-- 服务器 `/opt/rustdesk/data/` — 复用现有密钥对与数据库。
-
-## 5. 实现完成状态
-
-| 步骤 | 状态 |
-|---|---|
-| 提交 `RS_PUB_KEY` 改动并打 tag | ⬜ 待执行 |
-| GitHub Actions build job 产出 Linux 二进制 | ⬜ 待执行 |
-| 下载 artifact 并上传 101 服务器 | ⬜ 待执行 |
-| 服务器构建 `zzdesk-server:1.0.1` 镜像 | ⬜ 待执行 |
-| 替换容器（hbbr 先、hbbs 后） | ⬜ 待执行 |
-| 验证端口监听与服务健康 | ⬜ 待执行 |
-| 验证客户端连接 / 数据保持 | ⬜ 待执行 |
-
-## 6. 验证方式
-
-1. **服务健康**：`docker ps` 显示 `rustdesk-hbbs`/`rustdesk-hbbr` `Up`，无重启循环；`docker logs` 无 panic。
-2. **端口监听**：`ss -lntup | grep 2111` 显示 31115/31116(TCP+UDP)/31117/31118/31119 均在监听。
-3. **密钥未变**：`ls -la /opt/rustdesk/data/id_ed25519*` 时间戳无变化；客户端无需重新配置密钥即可连接。
-4. **数据库未变**：`/opt/rustdesk/data/db_v2.sqlite3` 时间戳无变化。
-5. **功能验证**：使用 ZZDesk 客户端连接 101 服务器，验证 ID 注册、直连/中继连接、远控画面正常。
-6. **回滚方案**：如异常，`docker compose up -d --force-recreate` 换回原镜像（保留 compose.yml.bak 或记录原 image digest）即可。
+重复升级后的连接验证，并将正式配置文件同步到已验证的版本。
