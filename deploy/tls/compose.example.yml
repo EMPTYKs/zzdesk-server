@@ -1,0 +1,39 @@
+# Fresh split deployment. Adapt existing installations in place instead of
+# replacing production Compose or key/database volumes.
+services:
+  hbbs:
+    image: "${ZZDESK_IMAGE:?set tested image or immutable digest}"
+    container_name: zzdesk-hbbs
+    command: ["hbbs", "-r", "${RELAY_ADDRESS:?set public relay host:31117}", "-k", "-"]
+    environment:
+      RUST_LOG: info
+      ZZDESK_RTC_PORT: "31120"
+      ZZDESK_RTC_BIND: "${RTC_BIND:-172.30.249.2}"
+    volumes:
+      - ./data:/root
+    ports:
+      - "31115:31115"
+      - "31116:31116"
+      - "31116:31116/udp"
+      - "127.0.0.1:31118:31118"
+    networks:
+      zzdesk-net: {}
+      rtc-net:
+        ipv4_address: "${RTC_BIND:-172.30.249.2}"
+    restart: unless-stopped
+  hbbr:
+    image: "${ZZDESK_RELAY_IMAGE:?set tested relay image or immutable digest}"
+    container_name: zzdesk-hbbr
+    command: ["hbbr", "-k", "${ZZDESK_PUBLIC_KEY:?set public key only}"]
+    ports:
+      - "31117:31117"
+      - "127.0.0.1:31119:31119"
+    networks:
+      zzdesk-net: {}
+    restart: unless-stopped
+networks:
+  zzdesk-net:
+    driver: bridge
+  rtc-net:
+    external: true
+    name: "${RTC_NETWORK:-zzdesk-rtc-internal}"

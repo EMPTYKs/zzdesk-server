@@ -1,0 +1,8 @@
+[Unit]
+Description=Check ZZDesk short-lived TLS certificate twice daily
+[Timer]
+OnCalendar=*-*-* 02,14:00:00
+RandomizedDelaySec=20min
+Persistent=true
+[Install]
+WantedBy=timers.target

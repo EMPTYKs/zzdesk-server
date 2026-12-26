@@ -1,0 +1,1316 @@
+use crate::peer::PeerMap;
+use hbb_common::{
+    bail,
+    bytes::Bytes,
+    futures_util::{SinkExt, StreamExt},
+    log,
+    protobuf::Message as _,
+    rendezvous_proto::{rendezvous_message, RendezvousMessage, RtcControl},
+    tokio, ResultType,
+};
+use sodiumoxide::{crypto::sign, randombytes};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, Mutex, Notify, Semaphore},
+    time::timeout,
+};
+use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
+use tungstenite::{
+    handshake::server::{ErrorResponse, Request, Response},
+    Message,
+};
+
+/// An explicitly selected private interface is required for the dedicated
+/// signaling listener. Never fall back to a wildcard or publicly routed IP.
+pub(crate) fn parse_private_bind(value: &str) -> ResultType<IpAddr> {
+    let ip: IpAddr = value.parse()?;
+    let private = match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback(),
+        IpAddr::V6(v) => v.is_unique_local() || v.is_loopback(),
+    };
+    if !private || ip.is_unspecified() || ip.is_multicast() {
+        bail!("RTC bind must be explicit private interface")
+    }
+    Ok(ip)
+}
+const VERSION: u32 = 1;
+const CAP: u64 = 1;
+const CAP_DURATION: u64 = 2;
+const DEFAULT_ATTEMPT_MS: u32 = 10_000;
+const MAX_ATTEMPT_MS: u32 = 60_000;
+const HELLO: u32 = 1;
+const CHALLENGE: u32 = 2;
+const PROVE: u32 = 3;
+const READY: u32 = 4;
+const OPEN: u32 = 5;
+const INVITE: u32 = 6;
+const OFFER: u32 = 7;
+const ANSWER: u32 = 8;
+const ICE: u32 = 9;
+const CLOSE: u32 = 10;
+const ERROR: u32 = 11;
+const PING: u32 = 12;
+const CONTROLLER: u32 = 1;
+const CONTROLLED: u32 = 2;
+const MAX_CHANNELS: usize = 512;
+// Keep bounded handshake headroom so a full ledger can accept a proven replacement.
+const MAX_HANDSHAKES: usize = 16;
+const MAX_SESSIONS: usize = 256;
+const MAX_INBOUND: usize = 1;
+const MAX_SDP: usize = 16384;
+const MAX_ICE: usize = 2048;
+const MAX_CANDIDATES: usize = 64;
+const MAX_FRAME: usize = 24576;
+const SESSION_TTL: Duration = Duration::from_secs(60);
+const IDLE: Duration = Duration::from_secs(60);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+type Ws = WebSocketStream<TcpStream>;
+
+fn put(out: &mut Vec<u8>, field: &[u8]) {
+    out.extend((field.len() as u32).to_be_bytes());
+    out.extend(field);
+}
+pub(crate) fn signing_bytes(m: &RtcControl) -> Vec<u8> {
+    let mut out = b"ZZDesk/RtcControl/v1\0".to_vec();
+    for field in [
+        &m.version.to_be_bytes()[..],
+        &m.kind.to_be_bytes(),
+        m.peer_id.as_bytes(),
+        m.target_id.as_bytes(),
+        m.nonce.as_ref(),
+        m.channel.as_ref(),
+        m.challenge.as_ref(),
+        m.session.as_ref(),
+        &m.role.to_be_bytes(),
+        &m.seq.to_be_bytes(),
+        m.payload.as_ref(),
+        m.peer_pk.as_ref(),
+        &m.capabilities.to_be_bytes(),
+        m.reason.as_bytes(),
+        m.other_channel.as_ref(),
+        m.signed_id_pk.as_ref(),
+    ] {
+        put(&mut out, field);
+    }
+    out
+}
+fn signed(mut m: RtcControl, sk: &sign::SecretKey) -> RtcControl {
+    m.signature = sign::sign_detached(&signing_bytes(&m), sk)
+        .to_bytes()
+        .to_vec()
+        .into();
+    m
+}
+fn verify(m: &RtcControl, pk: &sign::PublicKey) -> bool {
+    sign::Signature::from_bytes(&m.signature)
+        .ok()
+        .map_or(false, |sig| {
+            sign::verify_detached(&sig, &signing_bytes(m), pk)
+        })
+}
+fn random_id() -> Bytes {
+    randombytes::randombytes(32).into()
+}
+fn valid_id(s: &str) -> bool {
+    s.len() >= 6
+        && s.len() <= 253
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+fn valid_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            v.octets()[0] != 0
+                && !v.is_loopback()
+                && !v.is_link_local()
+                && !v.is_unspecified()
+                && !v.is_multicast()
+                && !v.is_broadcast()
+        }
+        IpAddr::V6(v) => {
+            v.to_ipv4().is_none()
+                && !v.is_loopback()
+                && !v.is_unspecified()
+                && !v.is_multicast()
+                && !v.is_unicast_link_local()
+        }
+    }
+}
+fn valid_ice(payload: &[u8]) -> bool {
+    if payload.len() > MAX_ICE {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let Some(candidate) = v.get("candidate").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let t: Vec<_> = candidate.split_ascii_whitespace().collect();
+    if t.len() < 8
+        || !t[0].starts_with("candidate:")
+        || t[1] != "1"
+        || !t[2].eq_ignore_ascii_case("udp")
+        || t[6] != "typ"
+        || !matches!(t[7], "host" | "srflx" | "prflx")
+    {
+        return false;
+    }
+    if t[3].parse::<u32>().is_err() || t[5].parse::<u16>().map_or(true, |p| p < 1024) {
+        return false;
+    }
+    t[4].parse::<IpAddr>().map_or(false, valid_ip)
+}
+fn valid_sdp(payload: &[u8], kind: u32) -> bool {
+    if payload.len() > MAX_SDP {
+        return false;
+    }
+    let Ok(txt) = std::str::from_utf8(payload) else {
+        return false;
+    };
+    let Some(encoded) = txt.strip_prefix("webrtc://") else {
+        return false;
+    };
+    let Ok(decoded) = base64::decode(encoded) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
+        return false;
+    };
+    let expected = if kind == OFFER { "offer" } else { "answer" };
+    if v.get("type").and_then(|v| v.as_str()) != Some(expected) {
+        return false;
+    }
+    let Some(sdp) = v.get("sdp").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    // Only trickled, independently signed candidate JSON may carry target addresses.
+    !sdp.lines().any(|l| {
+        l.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("a=candidate:")
+            || l.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("a=end-of-candidates")
+            || l.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("a=remote-candidates:")
+    }) && sdp.lines().any(|l| l.starts_with("a=fingerprint:sha-256 "))
+        && sdp.lines().filter(|l| l.starts_with("m=")).count() == 1
+        && sdp.lines().any(|l| l.starts_with("m=application "))
+}
+fn identity_blob(id: &str, pk: &sign::PublicKey, sk: &sign::SecretKey) -> ResultType<Bytes> {
+    let data = hbb_common::message_proto::IdPk {
+        id: id.to_owned(),
+        pk: pk.as_ref().to_vec().into(),
+        ..Default::default()
+    }
+    .write_to_bytes()?;
+    Ok(sign::sign(&data, sk).into())
+}
+#[derive(Clone)]
+struct Channel {
+    id: String,
+    role: u32,
+    capabilities: u64,
+    pk: sign::PublicKey,
+    tx: mpsc::Sender<RtcControl>,
+    cancel: Arc<Notify>,
+    next: u32,
+    opened: bool,
+    last_ping: Option<Instant>,
+}
+struct Session {
+    channel: [Bytes; 2],
+    ids: [String; 2],
+    seq: [u32; 2],
+    ice: [usize; 2],
+    offer: bool,
+    answer: bool,
+    deadline: Instant,
+}
+#[derive(Default)]
+struct Ledger {
+    channels: HashMap<Bytes, Channel>,
+    sessions: HashMap<Bytes, Session>,
+}
+struct Hub {
+    sk: sign::SecretKey,
+    pm: PeerMap,
+    ledger: Mutex<Ledger>,
+}
+impl Ledger {
+    fn error(&self, channel: &Bytes, session: Bytes, reason: &str, sk: &sign::SecretKey) {
+        if let Some(c) = self.channels.get(channel) {
+            let _ = c.tx.try_send(signed(
+                RtcControl {
+                    version: VERSION,
+                    kind: ERROR,
+                    channel: channel.clone(),
+                    peer_id: c.id.clone(),
+                    role: c.role,
+                    session,
+                    reason: reason.to_owned(),
+                    ..Default::default()
+                },
+                sk,
+            ));
+        }
+    }
+    fn remove_session(&mut self, id: &Bytes, reason: &str, sk: &sign::SecretKey) {
+        if let Some(s) = self.sessions.remove(id) {
+            for c in &s.channel {
+                self.error(c, id.clone(), reason, sk);
+            }
+        }
+    }
+    fn cleanup(&mut self, sk: &sign::SecretKey) {
+        let expired: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| Instant::now() >= s.deadline)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.remove_session(&id, "expired", sk)
+        }
+    }
+    fn disconnect(&mut self, ch: &Bytes, sk: &sign::SecretKey) {
+        self.channels.remove(ch);
+        let remove: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.channel.contains(ch))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in remove {
+            self.remove_session(&id, "closed", sk)
+        }
+    }
+    fn register(&mut self, ch: Bytes, c: Channel, sk: &sign::SecretKey) -> bool {
+        if self.channels.contains_key(&ch) {
+            return false;
+        }
+        let duplicate = self.channels.iter()
+            .find(|(_, old)| old.role == c.role && old.id == c.id)
+            .map(|(id, old)| (id.clone(), old.pk, old.cancel.clone()));
+        if let Some((old_ch, old_pk, cancel)) = duplicate {
+            // Only a fresh possession-proven controlled listener of exactly
+            // the same registered key may replace its half-open predecessor.
+            // Random channel IDs are generations: old cleanup cannot touch
+            // the new entry. Pending signaling is retired; established data
+            // connections have already detached from this control ledger.
+            if c.role != CONTROLLED || old_pk != c.pk {
+                return false;
+            }
+            self.disconnect(&old_ch, sk);
+            cancel.notify_one(); // permit survives before the old task starts selecting
+        } else if self.channels.len() >= MAX_CHANNELS {
+            return false;
+        }
+        self.channels.insert(ch, c);
+        true
+    }
+    fn open(&mut self, m: &RtcControl, sk: &sign::SecretKey) -> ResultType<()> {
+        self.open_with_policy(
+            m,
+            sk,
+            super::ALWAYS_USE_RELAY.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+    fn open_with_policy(
+        &mut self,
+        m: &RtcControl,
+        sk: &sign::SecretKey,
+        force_relay: bool,
+    ) -> ResultType<()> {
+        // Admin may enable relay-only after listener startup. Existing data
+        // connections are independent; new RTC sessions fail closed.
+        if force_relay {
+            bail!("RTC forbidden by current relay policy");
+        }
+        let Some(c) = self.channels.get(&m.channel).cloned() else {
+            bail!("channel absent")
+        };
+        if c.role != CONTROLLER
+            || m.peer_id == m.target_id
+            || !valid_id(&m.target_id)
+            || m.nonce.len() != 32
+            || !m.session.is_empty()
+            || !m.challenge.is_empty()
+            || !m.other_channel.is_empty()
+            || !m.peer_pk.is_empty()
+            || !m.signed_id_pk.is_empty()
+            || m.capabilities != 0
+            || !m.reason.is_empty()
+        {
+            bail!("invalid open")
+        }
+        if self.sessions.len() >= MAX_SESSIONS
+            || self.sessions.values().any(|s| s.channel[0] == m.channel)
+        {
+            bail!("session capacity")
+        }
+        let Some((other_ch, other)) = self
+            .channels
+            .iter()
+            .find(|(_, x)| x.role == CONTROLLED && x.id == m.target_id)
+            .map(|(k, v)| (k.clone(), v.clone()))
+        else {
+            bail!("target unavailable")
+        };
+        if self
+            .sessions
+            .values()
+            .filter(|s| s.channel[1] == other_ch)
+            .count()
+            >= MAX_INBOUND
+        {
+            bail!("target busy")
+        }
+        let requested = if m.payload.is_empty() {
+            DEFAULT_ATTEMPT_MS
+        } else {
+            if c.capabilities & CAP_DURATION == 0 || m.payload.len() != 4 {
+                bail!("unsupported RTC duration");
+            }
+            let value = u32::from_be_bytes(m.payload.as_ref().try_into()?);
+            if !(DEFAULT_ATTEMPT_MS..=MAX_ATTEMPT_MS).contains(&value) {
+                bail!("invalid RTC duration");
+            }
+            value
+        };
+        let agreed = if c.capabilities & other.capabilities & CAP_DURATION != 0 {
+            requested
+        } else {
+            DEFAULT_ATTEMPT_MS
+        };
+        let duration_payload = |caps: u64| -> Bytes {
+            if caps & CAP_DURATION != 0 { agreed.to_be_bytes().to_vec().into() }
+            else { Bytes::new() }
+        };
+        let session = random_id();
+        let common = RtcControl {
+            version: VERSION,
+            kind: INVITE,
+            peer_id: c.id.clone(),
+            target_id: other.id.clone(),
+            nonce: m.nonce.clone(),
+            session: session.clone(),
+            ..Default::default()
+        };
+        let a = signed(
+            RtcControl {
+                channel: m.channel.clone(),
+                other_channel: other_ch.clone(),
+                role: CONTROLLER,
+                payload: duration_payload(c.capabilities),
+                peer_pk: other.pk.as_ref().to_vec().into(),
+                signed_id_pk: identity_blob(&other.id, &other.pk, sk)?,
+                ..common.clone()
+            },
+            sk,
+        );
+        let b = signed(
+            RtcControl {
+                channel: other_ch.clone(),
+                other_channel: m.channel.clone(),
+                role: CONTROLLED,
+                payload: duration_payload(other.capabilities),
+                peer_pk: c.pk.as_ref().to_vec().into(),
+                signed_id_pk: identity_blob(&c.id, &c.pk, sk)?,
+                ..common
+            },
+            sk,
+        );
+        // Reserve both queue slots before enqueueing either invitation.
+        let pa =
+            c.tx.try_reserve()
+                .map_err(|_| hbb_common::anyhow::anyhow!("controller queue full"))?;
+        let pb = other
+            .tx
+            .try_reserve()
+            .map_err(|_| hbb_common::anyhow::anyhow!("target queue full"))?;
+        self.sessions.insert(
+            session,
+            Session {
+                channel: [m.channel.clone(), other_ch],
+                ids: [c.id, other.id],
+                seq: [0, 0],
+                ice: [0, 0],
+                offer: false,
+                answer: false,
+                deadline: Instant::now() + SESSION_TTL,
+            },
+        );
+        pa.send(a);
+        pb.send(b);
+        Ok(())
+    }
+    fn signal(&mut self, m: &RtcControl, sk: &sign::SecretKey) -> ResultType<()> {
+        let session_id = m.session.clone();
+        let Some(s) = self.sessions.get_mut(&session_id) else {
+            bail!("unknown session")
+        };
+        let i = match m.role {
+            CONTROLLER => 0,
+            CONTROLLED => 1,
+            _ => bail!("bad role"),
+        };
+        if Instant::now() >= s.deadline
+            || m.channel != s.channel[i]
+            || m.other_channel != s.channel[1 - i]
+            || m.peer_id != s.ids[i]
+            || m.target_id != s.ids[1 - i]
+            || m.seq != s.seq[i]
+            || !m.nonce.is_empty()
+            || !m.challenge.is_empty()
+            || !m.peer_pk.is_empty()
+            || !m.signed_id_pk.is_empty()
+            || m.capabilities != 0
+            || !m.reason.is_empty()
+        {
+            bail!("signal binding")
+        }
+        match m.kind {
+            OFFER => {
+                if i != 0 || s.offer || !valid_sdp(&m.payload, OFFER) {
+                    bail!("bad offer")
+                }
+                s.offer = true
+            }
+            ANSWER => {
+                if i != 1 || !s.offer || s.answer || !valid_sdp(&m.payload, ANSWER) {
+                    bail!("bad answer")
+                }
+                s.answer = true
+            }
+            ICE => {
+                if !s.offer
+                    || (i == 1 && !s.answer)
+                    || s.ice[i] >= MAX_CANDIDATES
+                    || !valid_ice(&m.payload)
+                {
+                    bail!("bad ice")
+                }
+                s.ice[i] += 1
+            }
+            CLOSE => {
+                if !m.payload.is_empty() {
+                    bail!("bad close")
+                }
+            }
+            _ => bail!("bad kind"),
+        }
+        let dst = s.channel[1 - i].clone();
+        s.seq[i] = s.seq[i]
+            .checked_add(1)
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("sequence overflow"))?;
+        if self
+            .channels
+            .get(&dst)
+            .map_or(true, |c| c.tx.try_send(m.clone()).is_err())
+        {
+            self.remove_session(&session_id, "queue closed", sk);
+            bail!("signal queue closed")
+        }
+        if m.kind == CLOSE {
+            self.sessions.remove(&session_id);
+        }
+        Ok(())
+    }
+    fn dispatch(&mut self, m: RtcControl, sk: &sign::SecretKey) -> ResultType<()> {
+        self.cleanup(sk);
+        let Some(c) = self.channels.get_mut(&m.channel) else {
+            bail!("channel absent")
+        };
+        if m.version != VERSION || m.role != c.role || m.peer_id != c.id || !verify(&m, &c.pk) {
+            bail!("bad auth")
+        }
+        match m.kind {
+            OPEN | PING => {
+                if m.seq != c.next {
+                    bail!("bad sequence")
+                }
+                c.next = c
+                    .next
+                    .checked_add(1)
+                    .ok_or_else(|| hbb_common::anyhow::anyhow!("sequence overflow"))?;
+                if m.kind == OPEN {
+                    if c.opened {
+                        bail!("one open per controller channel")
+                    }
+                    c.opened = true;
+                    self.open(&m, sk)
+                } else if m.target_id.is_empty()
+                    && m.session.is_empty()
+                    && m.nonce.is_empty()
+                    && m.challenge.is_empty()
+                    && m.payload.is_empty()
+                    && m.other_channel.is_empty()
+                    && m.peer_pk.is_empty()
+                    && m.signed_id_pk.is_empty()
+                    && m.capabilities == 0
+                    && m.reason.is_empty()
+                {
+                    if c.last_ping
+                        .map_or(false, |t| t.elapsed() < Duration::from_secs(1))
+                    {
+                        bail!("heartbeat rate")
+                    }
+                    c.last_ping = Some(Instant::now());
+                    c.tx.try_send(signed(m, sk))
+                        .map_err(|_| hbb_common::anyhow::anyhow!("heartbeat queue closed"))?;
+                    Ok(())
+                } else {
+                    bail!("bad heartbeat")
+                }
+            }
+            OFFER | ANSWER | ICE | CLOSE => self.signal(&m, sk),
+            _ => bail!("bad message"),
+        }
+    }
+}
+async fn send_control<T: SinkExt<Message> + Unpin>(ws: &mut T, msg: RtcControl) -> ResultType<()>
+where
+    T::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut env = RendezvousMessage::new();
+    env.set_rtc_control(msg);
+    timeout(
+        AUTH_TIMEOUT,
+        ws.send(Message::Binary(env.write_to_bytes()?.into())),
+    )
+    .await??;
+    Ok(())
+}
+fn parse_control(bytes: &[u8]) -> ResultType<RtcControl> {
+    if bytes.len() > MAX_FRAME {
+        bail!("rtc frame large")
+    }
+    match RendezvousMessage::parse_from_bytes(bytes)?.union {
+        Some(rendezvous_message::Union::RtcControl(m)) => Ok(m),
+        _ => bail!("rtc control required"),
+    }
+}
+async fn read_control(ws: &mut Ws) -> ResultType<RtcControl> {
+    match timeout(AUTH_TIMEOUT, ws.next()).await? {
+        Some(Ok(Message::Binary(b))) => parse_control(&b),
+        _ => bail!("rtc control expected"),
+    }
+}
+impl Hub {
+    async fn registered(&self, id: &str, role: u32) -> ResultType<sign::PublicKey> {
+        match role {
+            CONTROLLER => {
+                // A controlling-only device need not run native incoming
+                // sharing. Read only its existing canonical GUID/public key
+                // without populating the native peer map or marking it online.
+                // Reject any stale/inconsistent in-memory enrollment.
+                let Some((guid, pk)) = self.pm.db.rtc_controller_identity(id).await? else {
+                    bail!("controller not enrolled");
+                };
+                if guid.is_empty() { bail!("controller not enrolled"); }
+                if let Some(cached) = self.pm.get_in_memory(id).await {
+                    let cached = cached.read().await;
+                    if cached.guid != guid || cached.pk.as_ref() != pk.as_slice() {
+                        bail!("controller enrollment inconsistent");
+                    }
+                }
+                sign::PublicKey::from_slice(&pk)
+                    .ok_or_else(|| hbb_common::anyhow::anyhow!("peer key invalid"))
+            }
+            CONTROLLED => {
+                // A controlled listener must still have fresh native registration.
+                let Some(peer) = self.pm.get_in_memory(id).await else {
+                    bail!("peer not online");
+                };
+                let peer = peer.read().await;
+                if peer.last_reg_time.elapsed() >= Duration::from_secs(30) {
+                    bail!("peer not online");
+                }
+                sign::PublicKey::from_slice(&peer.pk)
+                    .ok_or_else(|| hbb_common::anyhow::anyhow!("peer key invalid"))
+            }
+            _ => bail!("invalid RTC identity role"),
+        }
+    }
+    async fn serve(self: Arc<Self>, stream: TcpStream) -> ResultType<()> {
+        let cfg = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(MAX_FRAME))
+            .max_frame_size(Some(MAX_FRAME))
+            .read_buffer_size(8192)
+            .write_buffer_size(8192);
+        let callback = |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
+            if req.uri().path() == "/ws/rtc" && req.uri().query().is_none() {
+                Ok(res)
+            } else {
+                let mut err = ErrorResponse::new(Some("not found".into()));
+                *err.status_mut() = tungstenite::http::StatusCode::NOT_FOUND;
+                Err(err)
+            }
+        };
+        let mut ws = timeout(
+            AUTH_TIMEOUT,
+            accept_hdr_async_with_config(stream, callback, Some(cfg)),
+        )
+        .await??;
+        let hello = read_control(&mut ws).await?;
+        if hello.version != VERSION
+            || hello.kind != HELLO
+            || !valid_id(&hello.peer_id)
+            || hello.nonce.len() != 32
+            || !matches!(hello.role, CONTROLLER | CONTROLLED)
+            || !hello.target_id.is_empty()
+            || !hello.channel.is_empty()
+            || !hello.challenge.is_empty()
+            || !hello.session.is_empty()
+            || hello.seq != 0
+            || !hello.payload.is_empty()
+            || !hello.signature.is_empty()
+            || !hello.peer_pk.is_empty()
+            || !matches!(hello.capabilities, 0 | CAP_DURATION)
+            || !hello.reason.is_empty()
+            || !hello.other_channel.is_empty()
+            || !hello.signed_id_pk.is_empty()
+        {
+            bail!("invalid hello")
+        }
+        let pk = self.registered(&hello.peer_id,hello.role).await?;
+        let ch = random_id();
+        let challenge = signed(
+            RtcControl {
+                version: VERSION,
+                kind: CHALLENGE,
+                peer_id: hello.peer_id.clone(),
+                role: hello.role,
+                nonce: hello.nonce,
+                channel: ch.clone(),
+                challenge: random_id(),
+                peer_pk: pk.as_ref().to_vec().into(),
+                capabilities: CAP | hello.capabilities,
+                ..Default::default()
+            },
+            &self.sk,
+        );
+        send_control(&mut ws, challenge.clone()).await?;
+        let prove = read_control(&mut ws).await?;
+        let expected = RtcControl {
+            kind: PROVE,
+            ..challenge.clone()
+        };
+        if signing_bytes(&prove) != signing_bytes(&expected)
+            || !verify(&prove, &pk)
+            || self.registered(&prove.peer_id,prove.role).await? != pk
+        {
+            bail!("proof rejected")
+        }
+        let (tx, mut rx) = mpsc::channel(64);
+        let channel = Channel {
+            id: prove.peer_id.clone(),
+            role: prove.role,
+            capabilities: prove.capabilities,
+            pk,
+            tx,
+            cancel: Arc::new(Notify::new()),
+            next: 0,
+            opened: false,
+            last_ping: None,
+        };
+        if !self
+            .ledger
+            .lock()
+            .await
+            .register(ch.clone(), channel.clone(), &self.sk)
+        {
+            bail!("channel unavailable")
+        }
+        let result=async{
+            send_control(&mut ws,signed(RtcControl{kind:READY,..prove},&self.sk)).await?;
+            let (mut writer,mut reader)=ws.split();
+            let mut last=Instant::now();
+            let mut tick=tokio::time::interval(Duration::from_secs(5));
+            loop{
+                tokio::select! {
+                    biased;
+                    _=channel.cancel.notified()=>break,
+                    _=tick.tick()=>{
+                        if last.elapsed()>IDLE || self.registered(&channel.id,channel.role).await?!=channel.pk {break;}
+                        self.ledger.lock().await.cleanup(&self.sk);
+                    }
+                    msg=rx.recv()=>match msg{Some(msg)=>send_control(&mut writer,msg).await?,None=>break},
+                    incoming=reader.next()=>match incoming{
+                        Some(Ok(Message::Binary(b)))=>{
+                            let m=parse_control(&b)?;
+                            if m.channel!=ch||self.registered(&channel.id,channel.role).await?!=channel.pk {bail!("channel changed")}
+                            last=Instant::now();
+                            let sess=m.session.clone();
+                            let valid_target=if m.kind==OPEN {
+                                let registered=self.registered(&m.target_id,CONTROLLED).await.ok();
+                                let lock=self.ledger.lock().await;
+                                registered.map_or(false,|pk|lock.channels.values().any(|c|c.role==CONTROLLED&&c.id==m.target_id&&c.pk==pk))
+                            } else {true};
+                            let result=if valid_target {self.ledger.lock().await.dispatch(m,&self.sk)}else{Err(hbb_common::anyhow::anyhow!("target unavailable"))};
+                            if result.is_err(){
+                                send_control(&mut writer,signed(RtcControl{version:VERSION,kind:ERROR,channel:ch.clone(),peer_id:channel.id.clone(),role:channel.role,session:sess,reason:"rejected".into(),..Default::default()},&self.sk)).await?;
+                                break;
+                            }
+                        },
+                        Some(Ok(Message::Ping(p)))=>{timeout(AUTH_TIMEOUT,writer.send(Message::Pong(p))).await??;},
+                        Some(Ok(Message::Pong(_)))=>{},
+                        Some(Ok(Message::Close(_)))|None=>break,
+                        _=>bail!("rtc frame rejected")
+                    }
+                }
+            }
+            Ok::<(),hbb_common::anyhow::Error>(())
+        }.await;
+        self.ledger.lock().await.disconnect(&ch, &self.sk);
+        result
+    }
+}
+pub(crate) async fn start(listener: TcpListener, pm: PeerMap, sk: sign::SecretKey) {
+    let hub = Arc::new(Hub {
+        pm,
+        sk,
+        ledger: Mutex::new(Ledger::default()),
+    });
+    let permits = Arc::new(Semaphore::new(MAX_CHANNELS + MAX_HANDSHAKES));
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                if let Ok(permit) = permits.clone().try_acquire_owned() {
+                    let hub = hub.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(e) = hub.serve(stream).await {
+                            log::debug!("RTC control ended: {e}");
+                        }
+                    });
+                }
+            }
+            Err(e) => {
+                log::error!("RTC listener failed: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rtc_bind_never_uses_public_or_wildcard() {
+        for v in ["", "0.0.0.0", "::", "8.8.8.8", "2001:4860:4860::8888"] {
+            assert!(parse_private_bind(v).is_err(), "{v}");
+        }
+        assert_eq!(
+            parse_private_bind("172.30.249.2").unwrap(),
+            "172.30.249.2".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_private_bind("127.0.0.1").unwrap(),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+    }
+    #[test]
+    fn signature_binds_every_channel_field() {
+        sodiumoxide::init().unwrap();
+        let (pk, sk) = sign::gen_keypair();
+        let mut m = signed(
+            RtcControl {
+                version: VERSION,
+                kind: OPEN,
+                peer_id: "test123".into(),
+                target_id: "test456".into(),
+                role: CONTROLLER,
+                channel: random_id(),
+                nonce: random_id(),
+                ..Default::default()
+            },
+            &sk,
+        );
+        assert!(verify(&m, &pk));
+        m.target_id = "test789".into();
+        assert!(!verify(&m, &pk));
+    }
+    #[test]
+    fn restrict_candidate_and_embedded_sdp() {
+        let ice = |a: &str, typ: &str| {
+            serde_json::json!({"candidate":format!("candidate:1 1 udp 2122260223 {} 50000 typ {}",a,typ)}).to_string()
+        };
+        assert!(valid_ice(ice("192.168.1.3", "host").as_bytes()));
+        for ip in [
+            "127.0.0.1",
+            "::ffff:127.0.0.1",
+            "169.254.1.1",
+            "224.0.0.1",
+            "0.0.0.0",
+            "fe80::1",
+        ] {
+            assert!(!valid_ice(ice(ip, "host").as_bytes()))
+        }
+        assert!(!valid_ice(ice("203.0.113.1", "relay").as_bytes()));
+        let sdp = |lines: &str| {
+            format!(
+                "webrtc://{}",
+                base64::encode(serde_json::json!({"type":"offer","sdp":lines}).to_string())
+            )
+        };
+        assert!(valid_sdp(
+            sdp("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 XX\r\n")
+                .as_bytes(),
+            OFFER
+        ));
+        assert!(!valid_sdp(sdp("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 XX\r\na=candidate:test\r\n").as_bytes(),OFFER));
+    }
+
+    struct Pair {
+        ledger: Ledger,
+        sk: sign::SecretKey,
+        pk: sign::PublicKey,
+        a: Bytes,
+        b: Bytes,
+        a_sk: sign::SecretKey,
+        b_sk: sign::SecretKey,
+        a_rx: mpsc::Receiver<RtcControl>,
+        b_rx: mpsc::Receiver<RtcControl>,
+    }
+    impl Pair {
+        fn new() -> Self {
+            sodiumoxide::init().unwrap();
+            let (pk, sk) = sign::gen_keypair();
+            let (a_pk, a_sk) = sign::gen_keypair();
+            let (b_pk, b_sk) = sign::gen_keypair();
+            let a = random_id();
+            let b = random_id();
+            let (a_tx, a_rx) = mpsc::channel(64);
+            let (b_tx, b_rx) = mpsc::channel(64);
+            let mut ledger = Ledger::default();
+            assert!(ledger.register(
+                a.clone(),
+                Channel {
+                    id: "controller1".into(),
+                    role: CONTROLLER,
+                    capabilities: CAP,
+                    pk: a_pk,
+                    tx: a_tx,
+                    cancel: Arc::new(Notify::new()),
+                    next: 0,
+                    opened: false,
+                    last_ping: None,
+                },
+                &sk
+            ));
+            assert!(ledger.register(
+                b.clone(),
+                Channel {
+                    id: "controlled1".into(),
+                    role: CONTROLLED,
+                    capabilities: CAP,
+                    pk: b_pk,
+                    tx: b_tx,
+                    cancel: Arc::new(Notify::new()),
+                    next: 0,
+                    opened: false,
+                    last_ping: None,
+                },
+                &sk
+            ));
+            Self {
+                ledger,
+                sk,
+                pk,
+                a,
+                b,
+                a_sk,
+                b_sk,
+                a_rx,
+                b_rx,
+            }
+        }
+        fn open(&mut self) -> Bytes {
+            let open = signed(
+                RtcControl {
+                    version: VERSION,
+                    kind: OPEN,
+                    peer_id: "controller1".into(),
+                    target_id: "controlled1".into(),
+                    role: CONTROLLER,
+                    channel: self.a.clone(),
+                    nonce: random_id(),
+                    ..Default::default()
+                },
+                &self.a_sk,
+            );
+            self.ledger.dispatch(open, &self.sk).unwrap();
+            let a = self.a_rx.try_recv().unwrap();
+            let b = self.b_rx.try_recv().unwrap();
+            assert!(verify(&a, &self.pk) && verify(&b, &self.pk));
+            assert_eq!(a.kind, INVITE);
+            assert_eq!(b.kind, INVITE);
+            assert_eq!(a.session, b.session);
+            assert_eq!(a.channel, self.a);
+            assert_eq!(b.other_channel, self.a);
+            let identity = sign::verify(&b.signed_id_pk, &self.pk).unwrap();
+            let identity = hbb_common::message_proto::IdPk::parse_from_bytes(&identity).unwrap();
+            assert_eq!(identity.id, "controller1");
+            assert_eq!(identity.pk, b.peer_pk);
+            a.session
+        }
+        fn msg(
+            &self,
+            session: &Bytes,
+            role: u32,
+            kind: u32,
+            seq: u32,
+            payload: Bytes,
+        ) -> RtcControl {
+            let (channel, other, peer, target, key) = if role == CONTROLLER {
+                (&self.a, &self.b, "controller1", "controlled1", &self.a_sk)
+            } else {
+                (&self.b, &self.a, "controlled1", "controller1", &self.b_sk)
+            };
+            signed(
+                RtcControl {
+                    version: VERSION,
+                    kind,
+                    role,
+                    seq,
+                    channel: channel.clone(),
+                    other_channel: other.clone(),
+                    peer_id: peer.into(),
+                    target_id: target.into(),
+                    session: session.clone(),
+                    payload,
+                    ..Default::default()
+                },
+                key,
+            )
+        }
+        fn sdp(kind: &str) -> Bytes {
+            format!("webrtc://{}",base64::encode(serde_json::json!({"type":kind,"sdp":"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 XX\r\n"}).to_string())).into_bytes().into()
+        }
+    }
+    #[tokio::test]
+    async fn controlled_reconnect_retires_old_generation_and_pending_session() {
+        let mut p = Pair::new();
+        let sess = p.open();
+        let stale = p.msg(&sess, CONTROLLED, ANSWER, 0, Pair::sdp("answer"));
+        let old = p.ledger.channels.get(&p.b).unwrap().clone();
+        let replacement_id = random_id();
+        let (tx, _rx) = mpsc::channel(64);
+        let replacement = Channel {
+            tx,
+            cancel: Arc::new(Notify::new()),
+            next: 0,
+            last_ping: None,
+            ..old.clone()
+        };
+        let (wrong_pk, _) = sign::gen_keypair();
+        assert!(!p.ledger.register(
+            random_id(), Channel{pk:wrong_pk,..replacement.clone()}, &p.sk));
+        let old_controller=p.ledger.channels.get(&p.a).unwrap().clone();
+        assert!(!p.ledger.register(random_id(), old_controller, &p.sk));
+        assert!(p.ledger.register(replacement_id.clone(), replacement, &p.sk));
+        assert!(!p.ledger.channels.contains_key(&p.b));
+        assert!(!p.ledger.sessions.contains_key(&sess));
+        assert_eq!(p.a_rx.try_recv().unwrap().kind, ERROR);
+        assert!(p.ledger.dispatch(stale,&p.sk).is_err());
+        timeout(Duration::from_millis(100),old.cancel.notified()).await.unwrap();
+        p.ledger.disconnect(&p.b,&p.sk); // delayed cleanup from old task
+        assert!(p.ledger.channels.contains_key(&replacement_id));
+    }
+    #[test]
+    fn full_ledger_allows_proven_replacement_without_expanding_capacity() {
+        let mut p=Pair::new();
+        let mut receivers=Vec::new();
+        let mut n=0;
+        while p.ledger.channels.len()<MAX_CHANNELS {
+            let (tx,rx)=mpsc::channel(1);
+            let template=p.ledger.channels.get(&p.b).unwrap().clone();
+            let ch=Channel{id:format!("isolated-capacity-{n}"),tx,
+                cancel:Arc::new(Notify::new()),..template};
+            assert!(p.ledger.register(random_id(),ch,&p.sk));
+            receivers.push(rx);
+            n+=1;
+        }
+        let (tx,_rx)=mpsc::channel(1);
+        let old=p.ledger.channels.get(&p.b).unwrap().clone();
+        let new=Channel{tx,cancel:Arc::new(Notify::new()),..old};
+        assert!(!p.ledger.register(random_id(),
+            Channel{id:"different-registered-peer".into(),..new.clone()},&p.sk));
+        let id=random_id();
+        assert!(p.ledger.register(id.clone(),new,&p.sk));
+        assert_eq!(p.ledger.channels.len(),MAX_CHANNELS);
+        assert!(p.ledger.channels.contains_key(&id));
+        assert!(!p.ledger.channels.contains_key(&p.b));
+    }
+    #[tokio::test]
+    async fn persisted_controller_proves_identity_without_native_listener() {
+        sodiumoxide::init().unwrap();
+        let tmp=tempfile::tempdir().unwrap();
+        let db=tmp.path().join("rtc-controller.sqlite");
+        let db_path=db.to_str().unwrap();
+        let (device_pk,device_sk)=sign::gen_keypair();
+        let (root_pk,root_sk)=sign::gen_keypair();
+        let id="prior-enrolled-controller";
+        // Canonical enrollment uses the existing DB/PeerMap path; restore
+        // persisted state with no native registration after server restart.
+        {
+            let mut pm=PeerMap::isolated_test_map(db_path).await.unwrap();
+            let peer=pm.get_or(id).await;
+            assert_eq!(pm.update_pk(id.into(),peer,"127.0.0.1:42111".parse().unwrap(),
+                Bytes::from_static(b"isolated-test-device-uuid"),
+                device_pk.0.to_vec().into(),"127.0.0.1".into()).await,
+                hbb_common::rendezvous_proto::register_pk_response::Result::OK);
+        }
+        let pm=PeerMap::isolated_test_map(db_path).await.unwrap();
+        assert!(pm.get_in_memory(id).await.is_none());
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        assert!(hub.registered(id,CONTROLLED).await.is_err());
+        assert_eq!(hub.registered(id,CONTROLLER).await.unwrap(),device_pk);
+        assert!(hub.registered(id,CONTROLLED).await.is_err());
+        assert!(hub.registered("never-enrolled",CONTROLLER).await.is_err());
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let hub2=hub.clone();
+        let accept=tokio::spawn(async move{
+            for _ in 0..5 {
+                let (stream,_)=listener.accept().await.unwrap();
+                let hub=hub2.clone();
+                tokio::spawn(async move{let _=hub.serve(stream).await;});
+            }
+        });
+        let join=|peer_id: &'static str, role: u32, key: sign::SecretKey, requested_cap: u64| async move {
+            let raw=TcpStream::connect(addr).await.unwrap();
+            let (mut ws,_)=tokio_tungstenite::client_async(format!("ws://{addr}/ws/rtc"),raw).await.unwrap();
+            let hello=RtcControl{version:VERSION,kind:HELLO,role,
+                peer_id:peer_id.into(),nonce:random_id(),capabilities:requested_cap,..Default::default()};
+            send_control(&mut ws,hello).await.unwrap();
+            let result=timeout(AUTH_TIMEOUT,ws.next()).await.unwrap();
+            let Some(Ok(frame))=result else{return (ws,None);};
+            let challenge=parse_control(&frame.into_data()).unwrap();
+            assert_eq!(challenge.kind,CHALLENGE);
+            assert_eq!(challenge.capabilities,CAP|requested_cap);
+            assert!(verify(&challenge,&root_pk));
+            let prove=signed(RtcControl{kind:PROVE,..challenge},&key);
+            send_control(&mut ws,prove).await.unwrap();
+            let result=timeout(AUTH_TIMEOUT,ws.next()).await.unwrap();
+            let ready=result.and_then(|x|x.ok()).map(|f|parse_control(&f.into_data()).unwrap());
+            (ws,ready)
+        };
+        let (_,wrong_sk)=sign::gen_keypair();
+        let (_unknown,unknown)=join("never-enrolled",CONTROLLER,device_sk.clone(),CAP_DURATION).await;
+        assert!(unknown.is_none());
+        let (_offline,offline)=join(id,CONTROLLED,device_sk.clone(),CAP_DURATION).await;
+        assert!(offline.is_none());
+        let (_wrong,wrong)=join(id,CONTROLLER,wrong_sk,CAP_DURATION).await;
+        assert!(wrong.is_none());
+        let (_invalid,bad_cap)=join(id,CONTROLLER,device_sk.clone(),4).await;
+        assert!(bad_cap.is_none());
+        let (mut good,ready)=join(id,CONTROLLER,device_sk,CAP_DURATION).await;
+        let ready=ready.expect("persisted controller proves signed possession");
+        assert_eq!(ready.kind,READY);
+        assert_eq!(ready.capabilities,CAP|CAP_DURATION);
+        assert!(verify(&ready,&root_pk));
+        assert_eq!(hub.ledger.lock().await.channels.len(),1);
+        assert!(hub.pm.db.rtc_controller_identity("never-enrolled").await.unwrap().is_none());
+        assert!(hub.pm.get_in_memory(id).await.is_none());
+        assert!(hub.registered(id,CONTROLLED).await.is_err());
+        let cached=hub.pm.get_or(id).await;
+        let (wrong_pk,_)=sign::gen_keypair();
+        cached.write().await.pk=wrong_pk.0.to_vec().into();
+        assert!(hub.registered(id,CONTROLLER).await.is_err());
+        good.close(None).await.unwrap();
+        accept.await.unwrap();
+    }
+    #[tokio::test]
+    async fn actual_authenticated_listener_half_open_replacement() {
+        sodiumoxide::init().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("rtc-test.sqlite");
+        let pm = PeerMap::isolated_test_map(db.to_str().unwrap()).await.unwrap();
+        let (root_pk, root_sk) = sign::gen_keypair();
+        let (peer_pk, peer_sk) = sign::gen_keypair();
+        let peer_id = "controlled-reconnect-test";
+        {
+            let entry = pm.get_or(peer_id).await;
+            let mut p = entry.write().await;
+            p.pk = peer_pk.0.to_vec().into();
+            p.last_reg_time = Instant::now();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub = Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let hub2=hub.clone();
+        let accept=tokio::spawn(async move{
+            for _ in 0..3 {
+                let (stream,_)=listener.accept().await.unwrap();
+                let hub=hub2.clone();
+                tokio::spawn(async move{let _=hub.serve(stream).await;});
+            }
+        });
+        let join=|key: sign::SecretKey| async move {
+            let raw=TcpStream::connect(addr).await.unwrap();
+            let (mut w,_)=tokio_tungstenite::client_async(format!("ws://{addr}/ws/rtc"),raw).await.unwrap();
+            let hello=RtcControl{version:VERSION,kind:HELLO,role:CONTROLLED,
+                peer_id:peer_id.into(),nonce:random_id(),..Default::default()};
+            send_control(&mut w,hello).await.unwrap();
+            let challenge=parse_control(&timeout(AUTH_TIMEOUT,w.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(challenge.kind,CHALLENGE);
+            assert!(verify(&challenge,&root_pk));
+            let prove=signed(RtcControl{kind:PROVE,..challenge},&key);
+            send_control(&mut w,prove.clone()).await.unwrap();
+            let ready=timeout(AUTH_TIMEOUT,w.next()).await.unwrap();
+            (w,prove,ready)
+        };
+        let (mut old,old_prove,old_ready)=join(peer_sk.clone()).await;
+        let old_ready=parse_control(&old_ready.unwrap().unwrap().into_data()).unwrap();
+        assert_eq!(old_ready.kind,READY);
+        assert!(verify(&old_ready,&root_pk));
+        let (_,wrong_sk)=sign::gen_keypair();
+        let (_bad,_,bad_ready)=join(wrong_sk).await;
+        assert!(bad_ready.is_none() || bad_ready.as_ref().is_some_and(|x|x.is_err()));
+        assert!(hub.ledger.lock().await.channels.contains_key(&old_prove.channel));
+        let (mut new,new_prove,new_ready)=join(peer_sk.clone()).await;
+        let new_ready=parse_control(&new_ready.unwrap().unwrap().into_data()).unwrap();
+        assert_eq!(new_ready.kind,READY);
+        assert!(verify(&new_ready,&root_pk));
+        assert_ne!(new_prove.channel,old_prove.channel);
+        let eof=timeout(Duration::from_secs(1),old.next()).await.unwrap();
+        assert!(eof.is_none() || eof.as_ref().is_some_and(|x|x.is_err()));
+        let ping=signed(RtcControl{version:VERSION,kind:PING,role:CONTROLLED,
+            peer_id:peer_id.into(),channel:new_prove.channel.clone(),..Default::default()},&peer_sk);
+        send_control(&mut new,ping.clone()).await.unwrap();
+        let pong=parse_control(&timeout(AUTH_TIMEOUT,new.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap();
+        assert_eq!(signing_bytes(&pong),signing_bytes(&ping));
+        assert!(verify(&pong,&root_pk));
+        assert_eq!(hub.ledger.lock().await.channels.len(),1);
+        assert!(hub.ledger.lock().await.channels.contains_key(&new_prove.channel));
+        new.close(None).await.unwrap();
+        accept.await.unwrap();
+    }
+    #[test]
+    fn signed_duration_negotiates_only_when_both_peers_support_it() {
+        for (ac,bc,request,expect_a,expect_b) in [
+            (CAP,CAP,None,None,None),
+            (CAP|CAP_DURATION,CAP|CAP_DURATION,Some(60_000),Some(60_000),Some(60_000)),
+            (CAP|CAP_DURATION,CAP,Some(60_000),Some(10_000),None),
+            (CAP,CAP|CAP_DURATION,None,None,Some(10_000)),
+            (CAP|CAP_DURATION,CAP|CAP_DURATION,None,Some(10_000),Some(10_000)),
+        ] {
+            let mut p=Pair::new();
+            p.ledger.channels.get_mut(&p.a).unwrap().capabilities=ac;
+            p.ledger.channels.get_mut(&p.b).unwrap().capabilities=bc;
+            let payload=request.map(|n:u32| n.to_be_bytes().to_vec().into()).unwrap_or_default();
+            let m=signed(RtcControl{version:VERSION,kind:OPEN,role:CONTROLLER,
+                peer_id:"controller1".into(),target_id:"controlled1".into(),
+                channel:p.a.clone(),nonce:random_id(),payload,..Default::default()},&p.a_sk);
+            p.ledger.dispatch(m,&p.sk).unwrap();
+            let a=p.a_rx.try_recv().unwrap();
+            let b=p.b_rx.try_recv().unwrap();
+            let check=|m:&RtcControl,expected:Option<u32>| {
+                assert!(verify(m,&p.pk));
+                assert_eq!(m.kind,INVITE);
+                if let Some(ms)=expected {
+                    assert_eq!(m.payload.as_ref(),&ms.to_be_bytes());
+                    let mut changed=m.clone();
+                    changed.payload=1u32.to_be_bytes().to_vec().into();
+                    assert!(!verify(&changed,&p.pk));
+                } else {
+                    assert!(m.payload.is_empty());
+                }
+            };
+            check(&a,expect_a);
+            check(&b,expect_b);
+            assert_eq!(a.session,b.session);
+            assert!(p.ledger.sessions[&a.session].deadline <= Instant::now()+SESSION_TTL);
+        }
+    }
+
+    #[test]
+    fn duration_overflow_unknown_shape_and_legacy_request_rejected() {
+        for (caps,payload) in [
+            (CAP,60_000u32.to_be_bytes().to_vec()),
+            (CAP|CAP_DURATION,vec![0,1,2]),
+            (CAP|CAP_DURATION,vec![0,1,2,3,4]),
+            (CAP|CAP_DURATION,0u32.to_be_bytes().to_vec()),
+            (CAP|CAP_DURATION,9_999u32.to_be_bytes().to_vec()),
+            (CAP|CAP_DURATION,60_001u32.to_be_bytes().to_vec()),
+            (CAP|CAP_DURATION,u32::MAX.to_be_bytes().to_vec()),
+        ] {
+            let mut p=Pair::new();
+            p.ledger.channels.get_mut(&p.a).unwrap().capabilities=caps;
+            p.ledger.channels.get_mut(&p.b).unwrap().capabilities=CAP|CAP_DURATION;
+            let m=signed(RtcControl{version:VERSION,kind:OPEN,role:CONTROLLER,
+                peer_id:"controller1".into(),target_id:"controlled1".into(),
+                channel:p.a.clone(),nonce:random_id(),payload:payload.into(),
+                ..Default::default()},&p.a_sk);
+            assert!(p.ledger.dispatch(m,&p.sk).is_err());
+            assert!(p.ledger.sessions.is_empty());
+            assert!(p.a_rx.try_recv().is_err());
+            assert!(p.b_rx.try_recv().is_err());
+        }
+    }
+    #[test]
+    fn invitation_identity_sequence_and_session_binding() {
+        let mut p = Pair::new();
+        let sess = p.open();
+        let answer = p.msg(&sess, CONTROLLED, ANSWER, 0, Pair::sdp("answer"));
+        assert!(p.ledger.dispatch(answer.clone(), &p.sk).is_err());
+        let offer = p.msg(&sess, CONTROLLER, OFFER, 0, Pair::sdp("offer"));
+        p.ledger.dispatch(offer.clone(), &p.sk).unwrap();
+        assert_eq!(p.b_rx.try_recv().unwrap(), offer);
+        assert!(p.ledger.dispatch(offer, &p.sk).is_err());
+        p.ledger.dispatch(answer.clone(), &p.sk).unwrap();
+        assert_eq!(p.a_rx.try_recv().unwrap(), answer);
+        let mut bad=p.msg(&sess,CONTROLLED,ICE,1,serde_json::json!({"candidate":"candidate:1 1 UDP 2122260223 192.168.1.3 50000 typ host"}).to_string().into_bytes().into());
+        bad.other_channel = random_id();
+        assert!(p.ledger.dispatch(bad, &p.sk).is_err());
+        let close = p.msg(&sess, CONTROLLER, CLOSE, 1, Bytes::new());
+        p.ledger.dispatch(close, &p.sk).unwrap();
+        assert!(!p.ledger.sessions.contains_key(&sess));
+    }
+    #[test]
+    fn changing_relay_policy_blocks_new_rtc() {
+        let mut p = Pair::new();
+        let msg = signed(
+            RtcControl {
+                version: VERSION,
+                kind: OPEN,
+                peer_id: "controller1".into(),
+                target_id: "controlled1".into(),
+                role: CONTROLLER,
+                channel: p.a.clone(),
+                nonce: random_id(),
+                ..Default::default()
+            },
+            &p.a_sk,
+        );
+        assert!(p.ledger.open_with_policy(&msg, &p.sk, true).is_err());
+        assert!(p.ledger.sessions.is_empty());
+        assert!(p.a_rx.try_recv().is_err());
+        assert!(p.b_rx.try_recv().is_err());
+        assert!(p.ledger.open_with_policy(&msg, &p.sk, false).is_ok());
+        assert_eq!(p.ledger.sessions.len(), 1);
+    }
+    #[test]
+    fn stale_session_cannot_forward() {
+        let mut p = Pair::new();
+        let sess = p.open();
+        p.ledger.sessions.get_mut(&sess).unwrap().deadline =
+            Instant::now() - Duration::from_secs(1);
+        let offer = p.msg(&sess, CONTROLLER, OFFER, 0, Pair::sdp("offer"));
+        assert!(p.ledger.dispatch(offer, &p.sk).is_err());
+        assert!(!p.ledger.sessions.contains_key(&sess));
+        assert_eq!(p.a_rx.try_recv().unwrap().kind, ERROR);
+        assert_eq!(p.b_rx.try_recv().unwrap().kind, ERROR);
+    }
+}

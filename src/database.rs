@@ -102,6 +102,17 @@ impl Database {
         .await?)
     }
 
+    /// RTC controlling-only identity lookup: read the canonical public key
+    /// and registration GUID only, and do not populate the native peer map.
+    pub(crate) async fn rtc_controller_identity(&self, id: &str) -> ResultType<Option<(Vec<u8>, Vec<u8>)>> {
+        let row = sqlx::query!(
+            "select guid, pk from peer where id = ? and (status is null or status <> 0)",
+            id
+        )
+        .fetch_optional(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(row.map(|r| (r.guid, r.pk)))
+    }
     pub async fn insert_peer(
         &self,
         id: &str,

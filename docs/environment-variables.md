@@ -261,3 +261,13 @@ ExecStart=/usr/bin/hbbs
 
 Ports 31118/31119 are only needed for the web client; you can omit them
 otherwise.
+
+
+## TLS / WebRTC（可选）
+
+| 变量 | 说明 |
+| --- | --- |
+| ZZDESK_RTC_PORT | 单独认证 RTC 信令端口，建议 31120，禁止宿主发布 |
+| ZZDESK_RTC_BIND | 明确私有绑定地址，必须和独立 Docker 内部桥及 Nginx upstream 一致；不要使用公网/wildcard |
+
+完整配置与证书续期：[TLS / WSS / WebRTC 部署](tls-webrtc-deployment.md)。默认客户端普通回退仍为 2.5 秒，只有显式配置较长时间且双方签名协商才允许最多 60 秒。

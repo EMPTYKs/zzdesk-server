@@ -18,6 +18,9 @@ enum ConnType {
 message RegisterPeerResponse { bool request_pk = 2; }
 
 message PunchHoleRequest { 
+  // A direct-only attempt never owns the relay fallback.
+  bool direct_only = 14;
+  bytes udp_probe_token = 13;
   string id = 1; 
   NatType nat_type = 2;
   string licence_key = 3;
@@ -55,6 +58,10 @@ message ControlledContext {
 }
 
 message PunchHole {
+  // 6 identifies a return-routable IPv6 candidate; legacy field 0 remains unchanged.
+  int32 udp_probe_family = 12;
+  bool direct_only = 13;
+  bytes udp_probe_token = 11;
   bytes socket_addr = 1;
   string relay_server = 2;
   NatType nat_type = 3;
@@ -67,11 +74,19 @@ message PunchHole {
 }
 
 message TestNatRequest {
+  int32 udp_probe_family = 6;
+  bytes udp_probe_token = 2;
+  bytes udp_probe_challenge = 3;
+  string udp_peer_id = 4;
+  int32 udp_probe_stage = 5;
   int32 serial = 1;
 }
 
 // per my test, uint/int has no difference in encoding, int not good for negative, use sint for negative
 message TestNatResponse {
+  int32 udp_probe_family = 5;
+  bytes udp_probe_token = 3;
+  bytes udp_probe_challenge = 4;
   int32 port = 1; 
   ConfigUpdate cu = 2; // for mobile
 }
@@ -83,6 +98,7 @@ enum NatType {
 }
 
 message PunchHoleSent {
+  bytes udp_probe_token = 9;
   bytes socket_addr = 1;
   string id = 2;
   string relay_server = 3;
@@ -240,6 +256,27 @@ message HttpProxyResponse {
   string error = 4;
 }
 
+// Versioned, opt-in authenticated RTC signaling. Never interpreted on legacy listeners.
+message RtcControl {
+  uint32 version = 1;
+  uint32 kind = 2;
+  string peer_id = 3;
+  string target_id = 4;
+  bytes nonce = 5;
+  bytes channel = 6;
+  bytes challenge = 7;
+  bytes session = 8;
+  uint32 role = 9;
+  uint32 seq = 10;
+  bytes payload = 11;
+  bytes signature = 12;
+  bytes peer_pk = 13;
+  uint64 capabilities = 14;
+  string reason = 15;
+  bytes other_channel = 16;
+  bytes signed_id_pk = 17;
+}
+
 message RendezvousMessage {
   oneof union {
     RegisterPeer register_peer = 6;
@@ -265,5 +302,6 @@ message RendezvousMessage {
     HealthCheck hc = 26;
     HttpProxyRequest http_proxy_request = 27;
     HttpProxyResponse http_proxy_response = 28;
+    RtcControl rtc_control = 30;
   }
 }

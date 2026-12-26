@@ -1,5 +1,10 @@
 use crate::common::*;
 use crate::peer::*;
+#[path = "udp_probe.rs"]
+mod udp_probe;
+#[path = "rtc_control.rs"]
+mod rtc_control;
+use udp_probe::{Probes, Role as ProbeRole};
 use hbb_common::{
     allow_err, bail,
     bytes::{Bytes, BytesMut},
@@ -115,6 +120,7 @@ fn max_message_kb(arg: &str) -> usize {
 // Store punch hole requests
 use once_cell::sync::Lazy;
 use tokio::sync::Mutex as TokioMutex; // differentiate if needed
+static UDP_PROBES: Lazy<TokioMutex<Probes>> = Lazy::new(|| TokioMutex::new(Probes::default()));
 #[derive(Clone)]
 struct PunchReqEntry { tm: Instant, from_ip: String, to_ip: String, to_id: String }
 static PUNCH_REQS: Lazy<TokioMutex<VecDeque<PunchReqEntry>>> = Lazy::new(|| TokioMutex::new(VecDeque::new()));
@@ -270,6 +276,25 @@ impl RendezvousServer {
                 }
             });
         };
+        // Dedicated RTC control ingress is opt-in, never on legacy public sockets.
+        // Bind only a dedicated private interface behind the validated TLS reverse proxy; never publish this port publicly.
+        if let Ok(value) = std::env::var("ZZDESK_RTC_PORT") {
+            let rtc_port: i32 = value.parse()?;
+            if rtc_port <= 0 || rtc_port > 65535 || [port,nat_port,ws_port].contains(&rtc_port) {
+                bail!("Invalid dedicated RTC port");
+            }
+            if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || rs.inner.mask.is_some() {
+                bail!("RTC control disallowed by existing relay/LAN policy");
+            }
+            let Some(sk) = rs.inner.sk.clone() else { bail!("RTC control requires server signing key") };
+            let rtc_bind = rtc_control::parse_private_bind(
+                &std::env::var("ZZDESK_RTC_BIND")
+                    .map_err(|_| hbb_common::anyhow::anyhow!("RTC control requires explicit private bind"))?,
+            )?;
+            let rtc_listener = create_tcp_listener(Some(rtc_bind), rtc_port).await?;
+            log::info!("Dedicated authenticated RTC control listener on {}",rtc_listener.local_addr()?);
+            tokio::spawn(rtc_control::start(rtc_listener,rs.pm.clone(),sk));
+        }
         let main_task = async move {
             loop {
                 log::info!("Start");
@@ -524,6 +549,32 @@ impl RendezvousServer {
                     });
                     socket.send(&msg_out, addr).await?
                 }
+                Some(rendezvous_message::Union::TestNatRequest(tar)) => {
+                    let addr = try_into_v4(addr);
+                    // Unknown/legacy requests never emit UDP replies. Only the bounded
+                    // return-routability challenge goes out, never a configuration update.
+                    if tar.udp_probe_stage == 2 && tar.udp_probe_token.len() == 32
+                        && tar.udp_probe_challenge.len() == 32 && bytes.len() <= 256
+                    {
+                        let challenge = UDP_PROBES.lock().await.challenge_family(&tar.udp_probe_token, addr, tar.udp_probe_family);
+                        if let Some(challenge) = challenge {
+                            let mut out = RendezvousMessage::new();
+                            out.set_test_nat_response(TestNatResponse {
+                                udp_probe_token: tar.udp_probe_token,
+                                udp_probe_challenge: Bytes::copy_from_slice(&challenge),
+                                udp_probe_family: tar.udp_probe_family,
+                                ..Default::default()
+                            });
+                            if out.compute_size() as usize <= bytes.len() {
+                                socket.send(&out, addr).await?;
+                            }
+                        }
+                    } else if tar.udp_probe_stage == 3 && tar.udp_probe_token.len() == 32
+                        && tar.udp_probe_challenge.len() == 32 && bytes.len() <= 256
+                    {
+                        UDP_PROBES.lock().await.echo_family(&tar.udp_probe_token, &tar.udp_probe_challenge, addr, tar.udp_probe_family);
+                    }
+                }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // UDP PunchHoleRequest is intentionally unsupported.
                     // The supported client path sends PunchHoleRequest over TCP/WS.
@@ -638,12 +689,69 @@ impl RendezvousServer {
                     allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
                 }
                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
-                    allow_err!(self.handle_hole_sent(phs, addr, None).await);
+                    if phs.udp_probe_token.is_empty() {
+                        allow_err!(self.handle_hole_sent(phs, addr, None).await);
+                    } else if !ws {
+                        let addr = try_into_v4(addr);
+                        let registered = if let Some(peer) = self.pm.get_in_memory(&phs.id).await {
+                            let peer = peer.read().await;
+                            peer.last_reg_time.elapsed().as_millis() < REG_TIMEOUT as u128
+                                && try_into_v4(peer.socket_addr).ip() == addr.ip()
+                        } else { false };
+                        if registered {
+                            let proof = UDP_PROBES.lock().await.controlled_take(&phs.udp_probe_token, addr, &phs.id);
+                            if let Some((controller, endpoint)) = proof {
+                                let mut out = RendezvousMessage::new();
+                                let relay_server = self.get_relay_server(controller.ip(), endpoint.ip());
+                                let mut response = PunchHoleResponse {
+                                    socket_addr: AddrMangle::encode(endpoint).into(),
+                                    pk: self.get_pk(&phs.version, phs.id).await,
+                                    relay_server,
+                                    is_udp: true,
+                                    ..Default::default()
+                                };
+                                if let Ok(nat) = phs.nat_type.enum_value() { response.set_nat_type(nat); }
+                                out.set_punch_hole_response(response);
+                                // Use the saved TCP endpoint, never the address supplied by B.
+                                allow_err!(self.send_to_tcp_sync(out, controller).await);
+                            }
+                        }
+                    }
                 }
                 Some(rendezvous_message::Union::LocalAddr(la)) => {
                     allow_err!(self.handle_local_addr(la, addr, None).await);
                 }
                 Some(rendezvous_message::Union::TestNatRequest(tar)) => {
+                    if tar.udp_probe_stage != 0 {
+                        if ws || sink.is_none() { return false; }
+                        let addr = try_into_v4(addr);
+                        let mut response = TestNatResponse::new();
+                        if tar.udp_probe_stage == 1 && tar.udp_probe_token.is_empty()
+                            && !tar.udp_peer_id.is_empty() && tar.udp_peer_id.len() <= MAX_PEER_ID_LEN
+                        {
+                            let online = if let Some(peer) = self.pm.get_in_memory(&tar.udp_peer_id).await {
+                                peer.read().await.last_reg_time.elapsed().as_millis() < REG_TIMEOUT as u128
+                            } else { false };
+                            if online {
+                                if let Some(token) = UDP_PROBES.lock().await.issue_family(ProbeRole::Controller {
+                                    tcp: addr, peer: tar.udp_peer_id
+                                }, addr.ip(), tar.udp_probe_family) {
+                                    response.udp_probe_token = Bytes::copy_from_slice(&token);
+                                    response.udp_probe_family = tar.udp_probe_family;
+                                }
+                            }
+                        } else if tar.udp_probe_stage == 4 && tar.udp_probe_token.len() == 32 {
+                            if let Some(endpoint) = UDP_PROBES.lock().await.query_family(&tar.udp_probe_token, addr, tar.udp_probe_family) {
+                                response.port = endpoint.map(|a| a.port() as i32).unwrap_or(0);
+                                response.udp_probe_token = tar.udp_probe_token;
+                                response.udp_probe_family = tar.udp_probe_family;
+                            }
+                        }
+                        let mut out = RendezvousMessage::new();
+                        out.set_test_nat_response(response);
+                        Self::send_to_sink(sink, out).await;
+                        return true;
+                    }
                     let mut msg_out = RendezvousMessage::new();
                     let mut res = TestNatResponse {
                         port: addr.port() as _,
@@ -801,6 +909,12 @@ impl RendezvousServer {
             });
             return Ok((msg_out, None));
         }
+        let addr = try_into_v4(addr);
+        // Trust only the verified mapping on this exact control connection and peer.
+        let mapping = if !ws && !ph.force_relay && !ph.udp_probe_token.is_empty() {
+            UDP_PROBES.lock().await.controller_take_family(&ph.udp_probe_token, addr, &ph.id)
+        } else { None };
+        ph.udp_port = 0;
         let id = ph.id;
         // punch hole request from A, relay to B,
         // check if in same intranet first,
@@ -833,23 +947,31 @@ impl RendezvousServer {
             let peer_is_lan = self.is_lan(peer_addr);
             let is_lan = self.is_lan(addr);
             let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
-            if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
-                if peer_is_lan {
+            // TCP NAT classification is not a policy decision and does not
+            // predict the separately proven UDP path. Keep explicit relay and
+            // the server/LAN relay policies distinct from that classification.
+            let server_requires_relay = ALWAYS_USE_RELAY.load(Ordering::SeqCst)
+                || (peer_is_lan ^ is_lan);
+            let relay_required = ph.force_relay || server_requires_relay;
+            if relay_required {
+                if peer_is_lan && server_requires_relay {
                     // https://github.com/rustdesk/rustdesk-server/issues/24
                     relay_server = self.inner.local_ip.clone()
                 }
                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
             }
+            // The default dual-stack UDP listener stores IPv4 registrations
+            // as IPv4-mapped IPv6, whereas the TCP control addr above was
+            // already normalized. Compare normalized addresses, retaining the
+            // original peer socket for delivery and all relay/proxy policies.
             let same_intranet: bool = !ws
-                && (peer_is_lan && is_lan || {
-                    match (peer_addr, addr) {
-                        (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
-                        (SocketAddr::V6(a), SocketAddr::V6(b)) => a.ip() == b.ip(),
-                        _ => false,
-                    }
-                });
+                && (peer_is_lan && is_lan || try_into_v4(peer_addr).ip() == addr.ip());
             let socket_addr = AddrMangle::encode(addr).into();
-            if same_intranet {
+            // A dedicated verified IPv6 attempt is independent of the
+            // shared IPv4 egress (e.g. CGNAT). Legacy/family0 still takes
+            // the original LocalAddr branch; mandatory relay still wins.
+            let verified_ipv6 = mapping.as_ref().map(|(_, family)| *family == 6).unwrap_or(false);
+            if same_intranet && !relay_required && !verified_ipv6 {
                 log::debug!(
                     "Fetch local addr {:?} {:?} request from {:?}",
                     id,
@@ -868,10 +990,32 @@ impl RendezvousServer {
                     peer_addr,
                     addr
                 );
+                // Do not trust ph.socket_addr_v6. A new IPv6-aware peer gets
+                // only the observed return-routable address. Keep udp_port=0
+                // for IPv6 so old controlled peers safely take the TCP path.
+                let (udp_port, udp_probe_token, udp_probe_family, socket_addr_v6) =
+                    if let Some((endpoint, family)) = mapping.filter(|_| !relay_required) {
+                        let token = UDP_PROBES.lock().await.issue_family(ProbeRole::Controlled {
+                            controller: addr, peer: id.clone(), tcp: None,
+                        }, try_into_v4(peer_addr).ip(), family);
+                        if let Some(token) = token {
+                            if family == 6 {
+                                (0, Bytes::copy_from_slice(&token), 6, AddrMangle::encode(endpoint).into())
+                            } else {
+                                (endpoint.port() as i32, Bytes::copy_from_slice(&token), 0, Bytes::new())
+                            }
+                        } else { (0, Bytes::new(), 0, Bytes::new()) }
+                    } else { (0, Bytes::new(), 0, Bytes::new()) };
                 msg_out.set_punch_hole(PunchHole {
                     socket_addr,
                     nat_type: ph.nat_type,
                     relay_server,
+                    udp_port,
+                    udp_probe_token,
+                    udp_probe_family,
+                    socket_addr_v6,
+                    direct_only: ph.direct_only || verified_ipv6,
+                    force_relay: relay_required,
                     ..Default::default()
                 });
             }
@@ -1257,35 +1401,13 @@ impl RendezvousServer {
     async fn handle_listener_inner(
         &mut self,
         stream: TcpStream,
-        mut addr: SocketAddr,
+        addr: SocketAddr,
         key: &str,
         ws: bool,
     ) -> ResultType<()> {
         let mut sink;
         if ws {
-            use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-            let callback = |req: &Request, response: Response| {
-                let headers = req.headers();
-                // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
-                // client IP is preserved when the WebSocket port runs behind a
-                // reverse proxy (WSS). They are NOT validated: anyone who can reach
-                // this port directly can spoof an arbitrary IP, bypassing IP-based
-                // rate limiting / blocking and corrupting logged IPs. Do not expose
-                // the WebSocket port directly to untrusted networks; only the
-                // reverse proxy, which overwrites these headers, should be able to
-                // connect to it.
-                // https://github.com/rustdesk/rustdesk-server/issues/634
-                let real_ip = headers
-                    .get("X-Real-IP")
-                    .or_else(|| headers.get("X-Forwarded-For"))
-                    .and_then(|header_value| header_value.to_str().ok());
-                if let Some(ip) = real_ip {
-                    if let Ok(ip) = ip.parse() {
-                        addr = SocketAddr::new(ip, addr.port());
-                    }
-                }
-                Ok(response)
-            };
+            // Direct public listener: trust the TCP peer, not request forwarding headers.
             let ws_config = tungstenite::protocol::WebSocketConfig::default()
                 .max_message_size(Some(*MAX_MESSAGE))
                 .max_frame_size(Some((*MAX_MESSAGE).min(WS_DEFAULT_MAX_FRAME_SIZE)))
@@ -1293,7 +1415,7 @@ impl RendezvousServer {
                 .write_buffer_size(WS_BUFFER_SIZE);
             let ws_stream = timeout(
                 30_000,
-                tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
+                tokio_tungstenite::accept_async_with_config(stream, Some(ws_config)),
             )
             .await??;
             let (a, mut b) = ws_stream.split();
@@ -1316,6 +1438,7 @@ impl RendezvousServer {
                 }
             }
         }
+        if !ws { UDP_PROBES.lock().await.revoke(try_into_v4(addr)); }
         if sink.is_none() {
             self.tcp_punch.lock().await.remove(&try_into_v4(addr));
         }

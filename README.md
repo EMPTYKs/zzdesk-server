@@ -1,5 +1,7 @@
 # ZZDesk Server
 
+TLS / WSS / WebRTC：[部署、证书续期及客户端接入](docs/tls-webrtc-deployment.md) · [签名协议](docs/rtc-control-v1.md) · [服务端公钥迁移](docs/key-migration.md) · [UDP/IPv6 安全打洞](docs/udp-punch-security.md)（新部署使用 deploy/tls 示例，现有安装增量适配）。
+
 ZZDesk Server 为自建远程桌面提供设备注册、连接协调和流量中继。两台设备通过 ID 建立连接时，服务端会协助它们尝试直连。直连失败时，会话可通过中继服务器转发。
 
 [快速部署](#快速部署) · [端口与防火墙](#端口与防火墙) · [客户端配置](#客户端配置) · [运行维护](#运行维护) · [源码构建](#源码构建) · [发布与升级](docs/plan_deploy_release.md)

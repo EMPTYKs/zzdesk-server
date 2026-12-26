@@ -438,42 +438,20 @@ async fn handle_connection(
 /// Prepares a TCP or WebSocket relay stream and begins pairing.
 async fn make_pair(
     stream: TcpStream,
-    mut addr: SocketAddr,
+    addr: SocketAddr,
     key: &str,
     limiter: Limiter,
     ws: bool,
 ) -> ResultType<()> {
     if ws {
-        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-        let callback = |req: &Request, response: Response| {
-            let headers = req.headers();
-            // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
-            // client IP is preserved when the WebSocket port runs behind a
-            // reverse proxy (WSS). They are NOT validated: anyone who can reach
-            // this port directly can spoof an arbitrary IP, bypassing IP-based
-            // rate limiting / blocking and corrupting logged IPs. Do not expose
-            // the WebSocket port directly to untrusted networks; only the
-            // reverse proxy, which overwrites these headers, should be able to
-            // connect to it.
-            // https://github.com/rustdesk/rustdesk-server/issues/634
-            let real_ip = headers
-                .get("X-Real-IP")
-                .or_else(|| headers.get("X-Forwarded-For"))
-                .and_then(|header_value| header_value.to_str().ok());
-            if let Some(ip) = real_ip {
-                if let Ok(ip) = ip.parse() {
-                    addr = SocketAddr::new(ip, addr.port());
-                }
-            }
-            Ok(response)
-        };
+        // Direct public listener: trust the TCP peer, not request forwarding headers.
         // The message bound is set in make_pair_, once the handshake is done.
         let ws_config = tungstenite::protocol::WebSocketConfig::default()
             .read_buffer_size(WS_BUFFER_SIZE)
             .write_buffer_size(WS_BUFFER_SIZE);
         let ws_stream = timeout(
             30_000,
-            tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
+            tokio_tungstenite::accept_async_with_config(stream, Some(ws_config)),
         )
         .await??;
         make_pair_(ws_stream, addr, key, limiter).await;
@@ -564,12 +542,14 @@ async fn relay(
         (sb * DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100. / 1000.) as usize; // in bit/ms
     let mut timer = interval(Duration::from_secs(3));
     let mut last_recv_time = std::time::Instant::now();
+    // Only a pair containing a WebSocket leg remains message-framed.
+    let framed = stream.is_ws() || peer.is_ws();
     loop {
         tokio::select! {
             res = peer.recv() => {
                 if let Some(Ok(bytes)) = res {
                     last_recv_time = std::time::Instant::now();
-                    let nb = bytes.len() * 8;
+                    let nb = (if framed { bytes.len().max(1) } else { bytes.len() }) * 8;
                     if blacked || downgrade {
                         blacklist_limiter.consume(nb).await;
                     } else {
@@ -578,7 +558,7 @@ async fn relay(
                     total_limiter.consume(nb).await;
                     total += nb;
                     total_s += nb;
-                    if !bytes.is_empty() {
+                    if framed || !bytes.is_empty() {
                         timeout(30_000, stream.send_raw(bytes.into())).await??;
                     }
                 } else {
@@ -588,7 +568,7 @@ async fn relay(
             res = stream.recv() => {
                 if let Some(Ok(bytes)) = res {
                     last_recv_time = std::time::Instant::now();
-                    let nb = bytes.len() * 8;
+                    let nb = (if framed { bytes.len().max(1) } else { bytes.len() }) * 8;
                     if blacked || downgrade {
                         blacklist_limiter.consume(nb).await;
                     } else {
@@ -597,7 +577,7 @@ async fn relay(
                     total_limiter.consume(nb).await;
                     total += nb;
                     total_s += nb;
-                    if !bytes.is_empty() {
+                    if framed || !bytes.is_empty() {
                         timeout(30_000, peer.send_raw(bytes.into())).await??;
                     }
                 } else {
@@ -694,6 +674,65 @@ mod tests {
     }
 
     /// Checks that stalled writes time out in either relay direction.
+    // Direct public WebSocket listeners must not overwrite the real TCP
+    // peer with an arbitrary forwarding header, even on a paired relay.
+    #[tokio::test]
+    async fn websocket_pair_usage_ignores_untrusted_forwarding_headers() {
+        use tungstenite::client::IntoClientRequest;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let uuid = "isolated-ws-header-identity-test".to_string();
+        let server = tokio::spawn(async move {
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                let (stream, peer) = listener.accept().await.unwrap();
+                tasks.push(tokio::spawn(async move {
+                    make_pair(stream, peer, "ws-test-key", Limiter::new(1_000_000.), true).await.unwrap();
+                }));
+            }
+            tasks
+        });
+        let connect = |spoof: &'static str| async move {
+            let tcp = TcpStream::connect(endpoint).await.unwrap();
+            let actual = tcp.local_addr().unwrap();
+            let mut req = format!("ws://{endpoint}").into_client_request().unwrap();
+            req.headers_mut().insert("X-Real-IP", spoof.parse().unwrap());
+            req.headers_mut().insert("X-Forwarded-For", "192.0.2.56".parse().unwrap());
+            let (ws, _) = tokio_tungstenite::client_async(req, tcp).await.unwrap();
+            (ws, actual)
+        };
+        let frame = || {
+            let mut m = RendezvousMessage::new();
+            m.set_request_relay(RequestRelay {
+                uuid: uuid.clone(), licence_key: "ws-test-key".into(), ..Default::default()
+            });
+            tungstenite::Message::Binary(m.write_to_bytes().unwrap().into())
+        };
+        let (mut a, _) = connect("192.0.2.55").await;
+        a.send(frame()).await.unwrap();
+        timeout(2_000, async {
+            while !PEERS.lock().await.contains_key(&uuid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let (mut b, actual) = connect("192.0.2.57").await;
+        b.send(frame()).await.unwrap();
+        let id = format!("{}:{}", actual.ip(), actual.port());
+        timeout(2_000, async {
+            while !USAGE.read().await.contains_key(&id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("paired relay uses actual TCP peer");
+        assert!(!USAGE.read().await.contains_key(&format!("192.0.2.57:{}", actual.port())));
+        a.send(tungstenite::Message::Binary(Bytes::from_static(b"ws-relay-test"))).await.unwrap();
+        let got = timeout(2_000, b.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(got.into_data().as_ref(), b"ws-relay-test");
+        drop(a);
+        drop(b);
+        for task in server.await.unwrap() { task.abort(); }
+        USAGE.write().await.remove(&id);
+    }
+
     #[tokio::test]
     async fn blocked_writes_in_both_directions_time_out() {
         tokio::join!(check_blocked_send(false), check_blocked_send(true));
@@ -818,20 +857,15 @@ impl StreamTrait for FramedStream {
 #[async_trait]
 impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
     async fn recv(&mut self) -> Option<Result<BytesMut, Error>> {
-        if let Some(msg) = self.next().await {
-            match msg {
-                Ok(msg) => {
-                    match msg {
-                        tungstenite::Message::Binary(bytes) => {
-                            Some(Ok(bytes[..].into())) // to-do: poor performance
-                        }
-                        _ => Some(Ok(BytesMut::new())),
-                    }
-                }
-                Err(err) => Some(Err(Error::new(std::io::ErrorKind::Other, err.to_string()))),
+        // A zero-length Binary message is real protocol data (an empty protobuf).
+        // WebSocket control and text messages must never be converted into it.
+        loop {
+            match self.next().await? {
+                Ok(tungstenite::Message::Binary(bytes)) => return Some(Ok(bytes[..].into())),
+                Ok(tungstenite::Message::Close(_)) => return None,
+                Ok(_) => continue,
+                Err(err) => return Some(Err(Error::new(std::io::ErrorKind::Other, err.to_string()))),
             }
-        } else {
-            None
         }
     }
 
@@ -956,6 +990,118 @@ mod message_size_tests {
             .unwrap();
         assert_eq!(&got[..], &big[..]);
     }
+    async fn wait_parked(uuid: &str) {
+        timeout(5_000, async {
+            while !PEERS.lock().await.contains_key(uuid) {
+                sleep(0.01).await;
+            }
+        }).await.expect("first relay leg never parked");
+    }
+
+    async fn expect_ws_binary(ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>, expected: &[u8]) {
+        loop {
+            let got = timeout(2_000, ws.next()).await.expect("missing websocket frame")
+                .expect("websocket closed").unwrap();
+            match got {
+                tungstenite::Message::Binary(bytes) => { assert_eq!(&bytes[..], expected); return; }
+                tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => continue,
+                other => panic!("unexpected websocket message: {:?}", other),
+            }
+        }
+    }
+
+    async fn ws_send_controls(ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>) {
+        ws.send(tungstenite::Message::Ping(Bytes::from_static(b"ping"))).await.unwrap();
+        ws.send(tungstenite::Message::Pong(Bytes::from_static(b"pong"))).await.unwrap();
+        ws.send(tungstenite::Message::Text("not a session message".into())).await.unwrap();
+    }
+
+    #[hbb_common::tokio::test]
+    async fn ws_pair_preserves_empty_session_frames_and_ignores_controls() {
+        let uuid = "ws-empty-session";
+        let mut a = ws_client(serve_one(true).await).await;
+        let mut b = ws_client(serve_one(true).await).await;
+        a.send(tungstenite::Message::Binary(relay_request(uuid).into())).await.unwrap();
+        wait_parked(uuid).await;
+        b.send(tungstenite::Message::Binary(relay_request(uuid).into())).await.unwrap();
+        ws_send_controls(&mut a).await;
+        a.send(tungstenite::Message::Binary(Bytes::from_static(b"first-marker"))).await.unwrap();
+        expect_ws_binary(&mut b, b"first-marker").await;
+        a.send(tungstenite::Message::Binary(Bytes::new())).await.unwrap();
+        a.send(tungstenite::Message::Binary(Bytes::from_static(b"after-empty-a"))).await.unwrap();
+        expect_ws_binary(&mut b, b"").await;
+        expect_ws_binary(&mut b, b"after-empty-a").await;
+        ws_send_controls(&mut b).await;
+        b.send(tungstenite::Message::Binary(Bytes::from_static(b"reverse-marker"))).await.unwrap();
+        expect_ws_binary(&mut a, b"reverse-marker").await;
+        b.send(tungstenite::Message::Binary(Bytes::new())).await.unwrap();
+        b.send(tungstenite::Message::Binary(Bytes::from_static(b"after-empty-b"))).await.unwrap();
+        expect_ws_binary(&mut a, b"").await;
+        expect_ws_binary(&mut a, b"after-empty-b").await;
+        b.send(tungstenite::Message::Close(None)).await.unwrap();
+        let closed = timeout(2_000, async {
+            loop {
+                match a.next().await {
+                    None | Some(Err(_)) | Some(Ok(tungstenite::Message::Close(_))) => break,
+                    Some(Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_))) => continue,
+                    other => panic!("close was forwarded as data: {:?}", other),
+                }
+            }
+        }).await;
+        assert!(closed.is_ok(), "websocket close did not end the paired relay");
+    }
+
+    #[hbb_common::tokio::test]
+    async fn mixed_pair_preserves_empty_session_frames_both_pair_orders() {
+        for ws_first in [true, false] {
+            let uuid = if ws_first {"empty-ws-first"} else {"empty-tcp-first"};
+            let ws_addr = serve_one(true).await;
+            let tcp_addr = serve_one(false).await;
+            let mut ws = ws_client(ws_addr).await;
+            let mut tcp = FramedStream::from(TcpStream::connect(tcp_addr).await.unwrap(), tcp_addr);
+            if ws_first {
+                ws.send(tungstenite::Message::Binary(relay_request(uuid).into())).await.unwrap();
+                wait_parked(uuid).await;
+                tcp.send_bytes(relay_request(uuid).into()).await.unwrap();
+            } else {
+                tcp.send_bytes(relay_request(uuid).into()).await.unwrap();
+                wait_parked(uuid).await;
+                ws.send(tungstenite::Message::Binary(relay_request(uuid).into())).await.unwrap();
+            }
+            ws_send_controls(&mut ws).await;
+            ws.send(tungstenite::Message::Binary(Bytes::from_static(b"marker"))).await.unwrap();
+            assert_eq!(&tcp.next_timeout(2_000).await.unwrap().unwrap()[..], b"marker");
+            ws.send(tungstenite::Message::Binary(Bytes::new())).await.unwrap();
+            ws.send(tungstenite::Message::Binary(Bytes::from_static(b"ws-next"))).await.unwrap();
+            assert!(tcp.next_timeout(2_000).await.unwrap().unwrap().is_empty());
+            assert_eq!(&tcp.next_timeout(2_000).await.unwrap().unwrap()[..], b"ws-next");
+            tcp.send_bytes(Bytes::new()).await.unwrap();
+            tcp.send_bytes(Bytes::from_static(b"tcp-next")).await.unwrap();
+            expect_ws_binary(&mut ws, b"").await;
+            expect_ws_binary(&mut ws, b"tcp-next").await;
+        }
+    }
+
+    #[hbb_common::tokio::test]
+    async fn raw_pair_keeps_original_empty_frame_header_in_both_directions() {
+        let uuid = "raw-empty-session";
+        let a_addr = serve_one(false).await;
+        let b_addr = serve_one(false).await;
+        let mut a = FramedStream::from(TcpStream::connect(a_addr).await.unwrap(), a_addr);
+        let mut b = FramedStream::from(TcpStream::connect(b_addr).await.unwrap(), b_addr);
+        a.send_bytes(relay_request(uuid).into()).await.unwrap();
+        wait_parked(uuid).await;
+        b.send_bytes(relay_request(uuid).into()).await.unwrap();
+        a.send_bytes(Bytes::new()).await.unwrap();
+        a.send_bytes(Bytes::from_static(b"raw-a")).await.unwrap();
+        assert!(b.next_timeout(2_000).await.unwrap().unwrap().is_empty());
+        assert_eq!(&b.next_timeout(2_000).await.unwrap().unwrap()[..], b"raw-a");
+        b.send_bytes(Bytes::new()).await.unwrap();
+        b.send_bytes(Bytes::from_static(b"raw-b")).await.unwrap();
+        assert!(a.next_timeout(2_000).await.unwrap().unwrap().is_empty());
+        assert_eq!(&a.next_timeout(2_000).await.unwrap().unwrap()[..], b"raw-b");
+    }
+
 }
 
 #[cfg(test)]

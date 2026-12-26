@@ -11,3 +11,16 @@ db_v2.sqlite3
 test.*
 .idea
 .env
+
+# Local build artifacts and TLS runtime files (never commit)
+/target-zig/
+/docker-classic/hbbs
+/docker-classic/hbbr
+/docker-classic/zzdesk-utils
+/deploy/tls/data/
+/deploy/tls/letsencrypt*/
+/deploy/tls/webroot/
+/deploy/tls/nginx/default.conf
+/deploy/tls/nginx/*.backup
+/deploy/tls/.renew.lock
+/deploy/tls/.loaded-tls-cert.sha256*
