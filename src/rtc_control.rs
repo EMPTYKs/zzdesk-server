@@ -42,6 +42,16 @@ pub(crate) fn parse_private_bind(value: &str) -> ResultType<IpAddr> {
 const VERSION: u32 = 1;
 const CAP: u64 = 1;
 const CAP_DURATION: u64 = 2;
+// Optional, separately signed purpose. Never downgrade a handover OPEN into a
+// normal desktop invitation. Both endpoints must explicitly advertise support.
+const CAP_HANDOVER: u64 = 4;
+const HANDOVER_MAGIC: &[u8; 4] = b"ZZL1";
+const HANDOVER_LEN: usize = 4 + 4 + 32;
+fn valid_hello_capabilities(caps: u64) -> bool {
+    caps & !(CAP_DURATION | CAP_HANDOVER) == 0
+        && (caps & CAP_HANDOVER == 0 || caps & CAP_DURATION != 0)
+}
+
 const DEFAULT_ATTEMPT_MS: u32 = 10_000;
 const MAX_ATTEMPT_MS: u32 = 60_000;
 const HELLO: u32 = 1;
@@ -62,6 +72,10 @@ const MAX_CHANNELS: usize = 512;
 // Keep bounded handshake headroom so a full ledger can accept a proven replacement.
 const MAX_HANDSHAKES: usize = 16;
 const MAX_SESSIONS: usize = 256;
+// Bounded inert records only for ended sessions of a still-live controlled
+// listener. These never consume active-session quota or route a packet.
+const MAX_RETIRED_SESSIONS: usize = MAX_SESSIONS * 2;
+const RETIRED_LATE_BUDGET: usize = MAX_CANDIDATES + 4;
 const MAX_INBOUND: usize = 1;
 const MAX_SDP: usize = 16384;
 const MAX_ICE: usize = 2048;
@@ -235,10 +249,18 @@ struct Session {
     answer: bool,
     deadline: Instant,
 }
+struct RetiredSession {
+    channel: [Bytes; 2],
+    ids: [String; 2],
+    saw_offer: bool,
+    expires: Instant,
+    remaining: usize,
+}
 #[derive(Default)]
 struct Ledger {
     channels: HashMap<Bytes, Channel>,
     sessions: HashMap<Bytes, Session>,
+    retired: HashMap<Bytes, RetiredSession>,
 }
 struct Hub {
     sk: sign::SecretKey,
@@ -263,14 +285,55 @@ impl Ledger {
             ));
         }
     }
+    fn retire_session(&mut self,id:&Bytes)->Option<Session>{
+        let session=self.sessions.remove(id)?;
+        if self.channels.contains_key(&session.channel[1]){
+            let now=Instant::now();
+            self.retired.retain(|_,old|old.expires>now);
+            if self.retired.len()>=MAX_RETIRED_SESSIONS{
+                if let Some(oldest)=self.retired.iter().min_by_key(|(_,v)|v.expires).map(|(k,_)|k.clone()){
+                    self.retired.remove(&oldest);
+                }
+            }
+            self.retired.insert(id.clone(),RetiredSession{
+                channel:session.channel.clone(),ids:session.ids.clone(),saw_offer:session.offer,
+                expires:now+SESSION_TTL,remaining:RETIRED_LATE_BUDGET,
+            });
+        }
+        Some(session)
+    }
+    // The caller already verified the current channel's registered identity
+    // and signature. Only exactly bound, well-formed late messages from the
+    // original controlled generation can be ignored. They are NEVER sent to
+    // a peer, counted as ICE, or allowed to recreate a session.
+    fn ignore_retired_signal(&mut self,m:&RtcControl)->ResultType<()>{
+        let Some(old)=self.retired.get_mut(&m.session) else{bail!("unknown session")};
+        if m.role!=CONTROLLED || m.channel!=old.channel[1] || m.other_channel!=old.channel[0]
+            || m.peer_id!=old.ids[1] || m.target_id!=old.ids[0] || Instant::now()>=old.expires
+            || old.remaining==0 || !m.nonce.is_empty() || !m.challenge.is_empty()
+            || !m.peer_pk.is_empty() || !m.signed_id_pk.is_empty() || m.capabilities!=0 || !m.reason.is_empty(){
+            bail!("retired signal binding")
+        }
+        let valid=match m.kind{
+            ANSWER=>old.saw_offer && m.seq==0 && valid_sdp(&m.payload,ANSWER),
+            ICE=>old.saw_offer && m.seq>=1 && m.seq<=MAX_CANDIDATES as u32 && valid_ice(&m.payload),
+            CLOSE=>m.seq<=MAX_CANDIDATES as u32+1 && m.payload.is_empty(),
+            _=>false,
+        };
+        if !valid{bail!("invalid retired signal")}
+        old.remaining-=1;
+        Ok(())
+    }
     fn remove_session(&mut self, id: &Bytes, reason: &str, sk: &sign::SecretKey) {
-        if let Some(s) = self.sessions.remove(id) {
+        if let Some(s) = self.retire_session(id) {
             for c in &s.channel {
                 self.error(c, id.clone(), reason, sk);
             }
         }
     }
     fn cleanup(&mut self, sk: &sign::SecretKey) {
+        let now=Instant::now();
+        self.retired.retain(|_,old|old.expires>now);
         let expired: Vec<_> = self
             .sessions
             .iter()
@@ -283,6 +346,7 @@ impl Ledger {
     }
     fn disconnect(&mut self, ch: &Bytes, sk: &sign::SecretKey) {
         self.channels.remove(ch);
+        self.retired.retain(|_,old|&old.channel[1]!=ch);
         let remove: Vec<_> = self
             .sessions
             .iter()
@@ -374,7 +438,24 @@ impl Ledger {
         {
             bail!("target busy")
         }
-        let requested = if m.payload.is_empty() {
+        // This public route hint is not a credential or application session
+        // secret. A controlled endpoint must independently look it up in its
+        // live authorized-session registry before accepting a candidate.
+        let handover = m.payload.starts_with(HANDOVER_MAGIC);
+        let requested = if handover {
+            let required = CAP_DURATION | CAP_HANDOVER;
+            if m.payload.len() != HANDOVER_LEN
+                || c.capabilities & other.capabilities & required != required
+                || m.payload[8..] == [0u8; 32]
+            {
+                bail!("unsupported or invalid RTC handover");
+            }
+            let value = u32::from_be_bytes(m.payload[4..8].try_into()?);
+            if !(DEFAULT_ATTEMPT_MS..=MAX_ATTEMPT_MS).contains(&value) {
+                bail!("invalid RTC handover duration");
+            }
+            value
+        } else if m.payload.is_empty() {
             DEFAULT_ATTEMPT_MS
         } else {
             if c.capabilities & CAP_DURATION == 0 || m.payload.len() != 4 {
@@ -392,7 +473,11 @@ impl Ledger {
             DEFAULT_ATTEMPT_MS
         };
         let duration_payload = |caps: u64| -> Bytes {
-            if caps & CAP_DURATION != 0 { agreed.to_be_bytes().to_vec().into() }
+            if handover {
+                // Both peers have the same negotiated capability, duration
+                // and purpose; the canonical frame signs the complete payload.
+                m.payload.clone()
+            } else if caps & CAP_DURATION != 0 { agreed.to_be_bytes().to_vec().into() }
             else { Bytes::new() }
         };
         let session = random_id();
@@ -456,7 +541,7 @@ impl Ledger {
     fn signal(&mut self, m: &RtcControl, sk: &sign::SecretKey) -> ResultType<()> {
         let session_id = m.session.clone();
         let Some(s) = self.sessions.get_mut(&session_id) else {
-            bail!("unknown session")
+            return self.ignore_retired_signal(m);
         };
         let i = match m.role {
             CONTROLLER => 0,
@@ -518,10 +603,13 @@ impl Ledger {
             .map_or(true, |c| c.tx.try_send(m.clone()).is_err())
         {
             self.remove_session(&session_id, "queue closed", sk);
+            // A valid answerer message racing a dead controller must not
+            // invalidate the persistent listener or another remote session.
+            if i==1{return Ok(());}
             bail!("signal queue closed")
         }
         if m.kind == CLOSE {
-            self.sessions.remove(&session_id);
+            self.retire_session(&session_id);
         }
         Ok(())
     }
@@ -675,7 +763,7 @@ impl Hub {
             || !hello.payload.is_empty()
             || !hello.signature.is_empty()
             || !hello.peer_pk.is_empty()
-            || !matches!(hello.capabilities, 0 | CAP_DURATION)
+            || !valid_hello_capabilities(hello.capabilities)
             || !hello.reason.is_empty()
             || !hello.other_channel.is_empty()
             || !hello.signed_id_pk.is_empty()
@@ -1260,6 +1348,294 @@ mod tests {
         }
     }
     #[test]
+    fn handover_purpose_is_signed_and_only_delivered_to_capable_peers() {
+        let caps = CAP | CAP_DURATION | CAP_HANDOVER;
+        assert!(valid_hello_capabilities(0));
+        assert!(valid_hello_capabilities(CAP_DURATION));
+        assert!(valid_hello_capabilities(CAP_DURATION | CAP_HANDOVER));
+        assert!(!valid_hello_capabilities(CAP_HANDOVER));
+        assert!(!valid_hello_capabilities(CAP | CAP_DURATION));
+        for (controller, controlled, accepted) in [
+            (caps, caps, true),
+            (caps, CAP | CAP_DURATION, false),
+            (CAP | CAP_DURATION, caps, false),
+            (CAP, CAP, false),
+        ] {
+            let mut p = Pair::new();
+            p.ledger.channels.get_mut(&p.a).unwrap().capabilities = controller;
+            p.ledger.channels.get_mut(&p.b).unwrap().capabilities = controlled;
+            let mut payload = HANDOVER_MAGIC.to_vec();
+            payload.extend_from_slice(&20_000u32.to_be_bytes());
+            payload.extend_from_slice(&[0x2a; 32]);
+            let m = signed(RtcControl {
+                version: VERSION, kind: OPEN, role: CONTROLLER,
+                peer_id: "controller1".into(), target_id: "controlled1".into(),
+                channel: p.a.clone(), nonce: random_id(), payload: payload.clone().into(),
+                ..Default::default()
+            }, &p.a_sk);
+            let result = p.ledger.dispatch(m, &p.sk);
+            assert_eq!(result.is_ok(), accepted);
+            if accepted {
+                let a = p.a_rx.try_recv().unwrap();
+                let b = p.b_rx.try_recv().unwrap();
+                assert_eq!(a.session, b.session);
+                for invite in [a, b] {
+                    assert_eq!(invite.kind, INVITE);
+                    assert_eq!(invite.payload.as_ref(), payload.as_slice());
+                    assert!(verify(&invite, &p.pk));
+                    let mut changed = invite;
+                    // Can't shorten this to an ordinary RTC invitation.
+                    changed.payload = 20_000u32.to_be_bytes().to_vec().into();
+                    assert!(!verify(&changed, &p.pk));
+                }
+            } else {
+                assert!(p.ledger.sessions.is_empty());
+                assert!(p.a_rx.try_recv().is_err());
+                assert!(p.b_rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_handover_capability_and_signed_invitations_over_local_websocket() {
+        sodiumoxide::init().unwrap();
+        let tmp=tempfile::tempdir().unwrap();
+        let db=tmp.path().join("rtc-handover.sqlite");
+        let mut pm=PeerMap::isolated_test_map(db.to_str().unwrap()).await.unwrap();
+        let (apk,ask)=sign::gen_keypair();
+        let (bpk,bsk)=sign::gen_keypair();
+        let (root_pk,root_sk)=sign::gen_keypair();
+        let aid="handover-controller";
+        let bid="handover-controlled";
+        let entry=pm.get_or(aid).await;
+        assert_eq!(pm.update_pk(aid.into(),entry,"127.0.0.1:42111".parse().unwrap(),
+            Bytes::from_static(b"isolated-handover-controller"),
+            apk.0.to_vec().into(),"127.0.0.1".into()).await,
+            hbb_common::rendezvous_proto::register_pk_response::Result::OK);
+        {
+            let entry=pm.get_or(bid).await;
+            let mut p=entry.write().await;
+            p.pk=bpk.0.to_vec().into();
+            p.last_reg_time=Instant::now();
+        }
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let hub2=hub.clone();
+        let accept=tokio::spawn(async move {
+            let mut tasks=Vec::new();
+            for _ in 0..2 {
+                let (s,_)=listener.accept().await.unwrap();
+                let h=hub2.clone();
+                tasks.push(tokio::spawn(async move { h.serve(s).await }));
+            }
+            tasks
+        });
+        let join=|peer_id:&'static str,role:u32,key:sign::SecretKey| async move {
+            let raw=TcpStream::connect(addr).await.unwrap();
+            let (mut ws,_)=tokio_tungstenite::client_async(format!("ws://{addr}/ws/rtc"),raw).await.unwrap();
+            let hello=RtcControl{version:VERSION,kind:HELLO,role,peer_id:peer_id.into(),
+                nonce:random_id(),capabilities:CAP_DURATION|CAP_HANDOVER,..Default::default()};
+            send_control(&mut ws,hello).await.unwrap();
+            let challenge=parse_control(&timeout(AUTH_TIMEOUT,ws.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(challenge.kind,CHALLENGE);
+            assert_eq!(challenge.capabilities,CAP|CAP_DURATION|CAP_HANDOVER);
+            assert!(verify(&challenge,&root_pk));
+            let prove=signed(RtcControl{kind:PROVE,..challenge},&key);
+            send_control(&mut ws,prove.clone()).await.unwrap();
+            let ready=parse_control(&timeout(AUTH_TIMEOUT,ws.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(ready.kind,READY);
+            assert_eq!(ready.capabilities,CAP|CAP_DURATION|CAP_HANDOVER);
+            assert!(verify(&ready,&root_pk));
+            (ws,prove.channel)
+        };
+        let (mut b,bch)=join(bid,CONTROLLED,bsk).await;
+        let (mut a,ach)=join(aid,CONTROLLER,ask.clone()).await;
+        let mut payload=HANDOVER_MAGIC.to_vec();
+        payload.extend_from_slice(&20_000u32.to_be_bytes());
+        payload.extend_from_slice(&[0x2a;32]);
+        let open=signed(RtcControl{version:VERSION,kind:OPEN,role:CONTROLLER,
+            peer_id:aid.into(),target_id:bid.into(),channel:ach.clone(),
+            nonce:random_id(),payload:payload.clone().into(),..Default::default()},&ask);
+        send_control(&mut a,open).await.unwrap();
+        let ai=parse_control(&timeout(AUTH_TIMEOUT,a.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap();
+        let bi=parse_control(&timeout(AUTH_TIMEOUT,b.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap();
+        assert_eq!(ai.kind,INVITE); assert_eq!(bi.kind,INVITE);
+        assert_eq!(ai.session,bi.session);
+        assert_eq!(ai.channel,ach); assert_eq!(bi.channel,bch);
+        assert_eq!(ai.other_channel,bch); assert_eq!(bi.other_channel,ach);
+        assert_eq!(ai.payload.as_ref(),payload.as_slice());
+        assert_eq!(bi.payload,ai.payload);
+        assert!(verify(&ai,&root_pk)); assert!(verify(&bi,&root_pk));
+        a.close(None).await.unwrap(); b.close(None).await.unwrap();
+        for task in accept.await.unwrap() {
+            // Cleanly owned isolated fixture, no external listener remains.
+            timeout(AUTH_TIMEOUT,task).await.unwrap().unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_listener_survives_late_retired_session_frames_and_new_open() {
+        sodiumoxide::init().unwrap();
+        let tmp=tempfile::tempdir().unwrap();
+        let db=tmp.path().join("rtc-handover.sqlite");
+        let mut pm=PeerMap::isolated_test_map(db.to_str().unwrap()).await.unwrap();
+        let (apk,ask)=sign::gen_keypair();
+        let (bpk,bsk)=sign::gen_keypair();
+        let (root_pk,root_sk)=sign::gen_keypair();
+        let aid="handover-controller";
+        let bid="handover-controlled";
+        let entry=pm.get_or(aid).await;
+        assert_eq!(pm.update_pk(aid.into(),entry,"127.0.0.1:42111".parse().unwrap(),
+            Bytes::from_static(b"isolated-handover-controller"),
+            apk.0.to_vec().into(),"127.0.0.1".into()).await,
+            hbb_common::rendezvous_proto::register_pk_response::Result::OK);
+        {
+            let entry=pm.get_or(bid).await;
+            let mut p=entry.write().await;
+            p.pk=bpk.0.to_vec().into();
+            p.last_reg_time=Instant::now();
+        }
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let hub2=hub.clone();
+        let accept=tokio::spawn(async move {
+            let mut tasks=Vec::new();
+            for _ in 0..3 {
+                let (s,_)=listener.accept().await.unwrap();
+                let h=hub2.clone();
+                tasks.push(tokio::spawn(async move { h.serve(s).await }));
+            }
+            tasks
+        });
+        let join=|peer_id:&'static str,role:u32,key:sign::SecretKey| async move {
+            let raw=TcpStream::connect(addr).await.unwrap();
+            let (mut ws,_)=tokio_tungstenite::client_async(format!("ws://{addr}/ws/rtc"),raw).await.unwrap();
+            let hello=RtcControl{version:VERSION,kind:HELLO,role,peer_id:peer_id.into(),
+                nonce:random_id(),capabilities:CAP_DURATION|CAP_HANDOVER,..Default::default()};
+            send_control(&mut ws,hello).await.unwrap();
+            let challenge=parse_control(&timeout(AUTH_TIMEOUT,ws.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(challenge.kind,CHALLENGE);
+            assert_eq!(challenge.capabilities,CAP|CAP_DURATION|CAP_HANDOVER);
+            assert!(verify(&challenge,&root_pk));
+            let prove=signed(RtcControl{kind:PROVE,..challenge},&key);
+            send_control(&mut ws,prove.clone()).await.unwrap();
+            let ready=parse_control(&timeout(AUTH_TIMEOUT,ws.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(ready.kind,READY);
+            assert_eq!(ready.capabilities,CAP|CAP_DURATION|CAP_HANDOVER);
+            assert!(verify(&ready,&root_pk));
+            (ws,prove.channel)
+        };
+        let (mut b,bch)=join(bid,CONTROLLED,bsk.clone()).await;
+        let (mut a,ach)=join(aid,CONTROLLER,ask.clone()).await;
+        let mut payload=HANDOVER_MAGIC.to_vec();
+        payload.extend_from_slice(&20_000u32.to_be_bytes());
+        payload.extend_from_slice(&[0x2a;32]);
+        let open=signed(RtcControl{version:VERSION,kind:OPEN,role:CONTROLLER,
+            peer_id:aid.into(),target_id:bid.into(),channel:ach.clone(),
+            nonce:random_id(),payload:payload.clone().into(),..Default::default()},&ask);
+        send_control(&mut a,open).await.unwrap();
+        let ai=parse_control(&timeout(AUTH_TIMEOUT,a.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap();
+        let bi=parse_control(&timeout(AUTH_TIMEOUT,b.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap();
+        assert_eq!(ai.kind,INVITE); assert_eq!(bi.kind,INVITE);
+        assert_eq!(ai.session,bi.session);
+        assert_eq!(ai.channel,ach); assert_eq!(bi.channel,bch);
+        assert_eq!(ai.other_channel,bch); assert_eq!(bi.other_channel,ach);
+        assert_eq!(ai.payload.as_ref(),payload.as_slice());
+        assert_eq!(bi.payload,ai.payload);
+        assert!(verify(&ai,&root_pk)); assert!(verify(&bi,&root_pk));
+        let offer=signed(RtcControl{version:VERSION,kind:OFFER,role:CONTROLLER,
+            peer_id:aid.into(),target_id:bid.into(),channel:ach.clone(),other_channel:bch.clone(),
+            session:ai.session.clone(),seq:0,payload:Pair::sdp("offer"),..Default::default()},&ask);
+        send_control(&mut a,offer.clone()).await.unwrap();
+        assert_eq!(read_control(&mut b).await.unwrap(),offer);
+        // Controller cancels while the controlled listener still has
+        // correctly signed answer/ICE/CLOSE messages queued.
+        a.close(None).await.unwrap();
+        let ended=read_control(&mut b).await.unwrap();
+        assert_eq!(ended.kind,ERROR);assert_eq!(ended.session,bi.session);
+        assert!(verify(&ended,&root_pk));
+        let late=|kind:u32,seq:u32,payload:Bytes|signed(RtcControl{version:VERSION,kind,role:CONTROLLED,
+            peer_id:bid.into(),target_id:aid.into(),channel:bch.clone(),other_channel:ach.clone(),
+            session:bi.session.clone(),seq,payload,..Default::default()},&bsk);
+        let late_answer=late(ANSWER,0,Pair::sdp("answer"));
+        let late_ice=late(ICE,1,serde_json::json!({"candidate":"candidate:1 1 UDP 2122260223 192.168.1.3 50000 typ host"}).to_string().into_bytes().into());
+        let late_close=late(CLOSE,2,Bytes::new());
+        send_control(&mut b,late_answer).await.unwrap();
+        send_control(&mut b,late_ice).await.unwrap();
+        send_control(&mut b,late_close.clone()).await.unwrap();
+        let ping=signed(RtcControl{version:VERSION,kind:PING,role:CONTROLLED,
+            peer_id:bid.into(),channel:bch.clone(),..Default::default()},&bsk);
+        send_control(&mut b,ping.clone()).await.unwrap();
+        let response=read_control(&mut b).await.unwrap();
+        assert_eq!(response.kind,PING,"retired session must not terminate persistent listener");
+        assert!(verify(&response,&root_pk));assert_eq!(signing_bytes(&response),signing_bytes(&ping));
+        // Same listener accepts a new candidate, without another handshake.
+        let (mut again,ach2)=join(aid,CONTROLLER,ask.clone()).await;
+        let open2=signed(RtcControl{version:VERSION,kind:OPEN,role:CONTROLLER,
+            peer_id:aid.into(),target_id:bid.into(),channel:ach2.clone(),nonce:random_id(),
+            payload:payload.clone().into(),..Default::default()},&ask);
+        send_control(&mut again,open2).await.unwrap();
+        let ai2=read_control(&mut again).await.unwrap();let bi2=read_control(&mut b).await.unwrap();
+        assert_eq!(ai2.kind,INVITE);assert_eq!(bi2.kind,INVITE);
+        assert_eq!(ai2.session,bi2.session);assert_ne!(ai2.session,ai.session);
+        assert_eq!(bi2.channel,bch);assert_eq!(bi2.other_channel,ach2);
+        assert!(verify(&bi2,&root_pk));assert!(verify(&ai2,&root_pk));
+        // Exact replay is inert; cannot reach the new controller.
+        send_control(&mut b,late_close).await.unwrap();
+        let offer2=signed(RtcControl{version:VERSION,kind:OFFER,role:CONTROLLER,
+            peer_id:aid.into(),target_id:bid.into(),channel:ach2.clone(),other_channel:bch.clone(),
+            session:ai2.session.clone(),seq:0,payload:Pair::sdp("offer"),..Default::default()},&ask);
+        send_control(&mut again,offer2.clone()).await.unwrap();
+        assert_eq!(read_control(&mut b).await.unwrap(),offer2);
+        let answer2=signed(RtcControl{version:VERSION,kind:ANSWER,role:CONTROLLED,
+            peer_id:bid.into(),target_id:aid.into(),channel:bch.clone(),other_channel:ach2.clone(),
+            session:ai2.session.clone(),seq:0,payload:Pair::sdp("answer"),..Default::default()},&bsk);
+        send_control(&mut b,answer2.clone()).await.unwrap();
+        assert_eq!(read_control(&mut again).await.unwrap(),answer2);
+        again.close(None).await.unwrap(); b.close(None).await.unwrap();
+        for task in accept.await.unwrap() {
+            // Cleanly owned isolated fixture, no external listener remains.
+            timeout(AUTH_TIMEOUT,task).await.unwrap().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn handover_invalid_payload_cannot_allocate_or_downgrade() {
+        let caps = CAP | CAP_DURATION | CAP_HANDOVER;
+        let make_payload = |ms: u32, tag: [u8; 32]| {
+            let mut data = HANDOVER_MAGIC.to_vec();
+            data.extend_from_slice(&ms.to_be_bytes());
+            data.extend_from_slice(&tag);
+            data
+        };
+        let mut trailing = make_payload(20_000, [1;32]);
+        trailing.push(0);
+        let mut truncated = make_payload(20_000,[1;32]);
+        truncated.pop();
+        for payload in [
+            make_payload(0,[1;32]), make_payload(60_001,[1;32]),
+            make_payload(20_000,[0;32]), trailing, truncated,
+            b"ZZL2".to_vec(),
+        ] {
+            let mut p = Pair::new();
+            p.ledger.channels.get_mut(&p.a).unwrap().capabilities = caps;
+            p.ledger.channels.get_mut(&p.b).unwrap().capabilities = caps;
+            let m = signed(RtcControl {
+                version: VERSION, kind: OPEN, role: CONTROLLER,
+                peer_id: "controller1".into(), target_id: "controlled1".into(),
+                channel: p.a.clone(), nonce: random_id(), payload: payload.into(),
+                ..Default::default()
+            }, &p.a_sk);
+            assert!(p.ledger.dispatch(m,&p.sk).is_err());
+            assert!(p.ledger.sessions.is_empty());
+            assert!(p.a_rx.try_recv().is_err());
+            assert!(p.b_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn invitation_identity_sequence_and_session_binding() {
         let mut p = Pair::new();
         let sess = p.open();
@@ -1313,4 +1689,52 @@ mod tests {
         assert_eq!(p.a_rx.try_recv().unwrap().kind, ERROR);
         assert_eq!(p.b_rx.try_recv().unwrap().kind, ERROR);
     }
+    #[test]
+    fn retired_answerer_signal_is_inert_and_bound_to_original_generation(){
+        let mut p=Pair::new();
+        let session=p.open();
+        let offer=p.msg(&session,CONTROLLER,OFFER,0,Pair::sdp("offer"));
+        p.ledger.dispatch(offer,&p.sk).unwrap();
+        assert_eq!(p.b_rx.try_recv().unwrap().kind,OFFER);
+        p.ledger.disconnect(&p.a,&p.sk);
+        assert!(p.ledger.sessions.is_empty());
+        assert_eq!(p.b_rx.try_recv().unwrap().kind,ERROR);
+        let late=p.msg(&session,CONTROLLED,CLOSE,0,Bytes::new());
+        assert!(p.ledger.dispatch(late.clone(),&p.sk).is_ok());
+        assert!(p.ledger.sessions.is_empty());
+        assert!(p.b_rx.try_recv().is_err());
+        let mut cross=late.clone();cross.other_channel=random_id();
+        cross=signed(cross,&p.b_sk);
+        assert!(p.ledger.dispatch(cross,&p.sk).is_err());
+        let mut unknown=late.clone();unknown.session=random_id();
+        unknown=signed(unknown,&p.b_sk);
+        assert!(p.ledger.dispatch(unknown,&p.sk).is_err());
+        let mut malformed=late.clone();malformed.payload=b"bad".to_vec().into();
+        malformed=signed(malformed,&p.b_sk);
+        assert!(p.ledger.dispatch(malformed,&p.sk).is_err());
+        let mut forged=late.clone();forged.signature=Bytes::new();
+        assert!(p.ledger.dispatch(forged,&p.sk).is_err());
+        p.ledger.retired.get_mut(&session).unwrap().expires=Instant::now()-Duration::from_secs(1);
+        assert!(p.ledger.dispatch(late,&p.sk).is_err());
+        assert!(p.ledger.retired.is_empty());
+    }
+
+    #[test]
+    fn controller_queue_failure_retires_only_session_not_listener(){
+        let mut p=Pair::new();let session=p.open();
+        let offer=p.msg(&session,CONTROLLER,OFFER,0,Pair::sdp("offer"));
+        p.ledger.dispatch(offer,&p.sk).unwrap();assert_eq!(p.b_rx.try_recv().unwrap().kind,OFFER);
+        p.a_rx.close();
+        let answer=p.msg(&session,CONTROLLED,ANSWER,0,Pair::sdp("answer"));
+        assert!(p.ledger.dispatch(answer,&p.sk).is_ok());
+        assert!(p.ledger.channels.contains_key(&p.b));
+        assert!(!p.ledger.sessions.contains_key(&session));
+        assert!(p.ledger.retired.contains_key(&session));
+        assert_eq!(p.b_rx.try_recv().unwrap().kind,ERROR);
+        assert_eq!(p.ledger.retired[&session].remaining,RETIRED_LATE_BUDGET);
+        let close=p.msg(&session,CONTROLLED,CLOSE,1,Bytes::new());
+        for _ in 0..RETIRED_LATE_BUDGET {assert!(p.ledger.dispatch(close.clone(),&p.sk).is_ok());}
+        assert!(p.ledger.dispatch(close,&p.sk).is_err());
+    }
+
 }
