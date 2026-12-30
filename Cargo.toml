@@ -1,6 +1,6 @@
 [package]
 name = "hbbs"
-version = "1.0.2"
+version = "1.0.3"
 authors = ["ZZDesk <zzdesk@example.com>"]
 edition = "2021"
 build = "build.rs"

@@ -45,11 +45,15 @@ const CAP_DURATION: u64 = 2;
 // Optional, separately signed purpose. Never downgrade a handover OPEN into a
 // normal desktop invitation. Both endpoints must explicitly advertise support.
 const CAP_HANDOVER: u64 = 4;
+#[path="rtc_initial_quic.rs"]
+mod initial_quic;
+const CAP_INITIAL_QUIC:u64=initial_quic::CAP;
 const HANDOVER_MAGIC: &[u8; 4] = b"ZZL1";
 const HANDOVER_LEN: usize = 4 + 4 + 32;
 fn valid_hello_capabilities(caps: u64) -> bool {
-    caps & !(CAP_DURATION | CAP_HANDOVER) == 0
-        && (caps & CAP_HANDOVER == 0 || caps & CAP_DURATION != 0)
+    caps & !(CAP_DURATION | CAP_HANDOVER | CAP_INITIAL_QUIC) == 0
+        && (caps & (CAP_HANDOVER | CAP_INITIAL_QUIC) == 0 || caps & CAP_DURATION != 0)
+        && (caps & CAP_INITIAL_QUIC == 0 || caps & CAP_HANDOVER == 0)
 }
 
 const DEFAULT_ATTEMPT_MS: u32 = 10_000;
@@ -69,6 +73,11 @@ const PING: u32 = 12;
 const CONTROLLER: u32 = 1;
 const CONTROLLED: u32 = 2;
 const MAX_CHANNELS: usize = 512;
+// New opt-in listeners have their own bounded budget; they must not consume
+// the pre-existing RTC channel/session/retired ledger allowance.
+const MAX_INITIAL_CHANNELS: usize = 128;
+const MAX_INITIAL_SESSIONS: usize = 64;
+const MAX_INITIAL_RETIRED_SESSIONS: usize = MAX_INITIAL_SESSIONS * 2;
 // Keep bounded handshake headroom so a full ledger can accept a proven replacement.
 const MAX_HANDSHAKES: usize = 16;
 const MAX_SESSIONS: usize = 256;
@@ -247,12 +256,16 @@ struct Session {
     ice: [usize; 2],
     offer: bool,
     answer: bool,
+    initial_quic:bool,
+    quic_end:[bool;2],
+    quic_ready:[bool;2],
     deadline: Instant,
 }
 struct RetiredSession {
     channel: [Bytes; 2],
     ids: [String; 2],
     saw_offer: bool,
+    initial_quic:bool,
     expires: Instant,
     remaining: usize,
 }
@@ -290,13 +303,15 @@ impl Ledger {
         if self.channels.contains_key(&session.channel[1]){
             let now=Instant::now();
             self.retired.retain(|_,old|old.expires>now);
-            if self.retired.len()>=MAX_RETIRED_SESSIONS{
-                if let Some(oldest)=self.retired.iter().min_by_key(|(_,v)|v.expires).map(|(k,_)|k.clone()){
+            let max=if session.initial_quic{MAX_INITIAL_RETIRED_SESSIONS}else{MAX_RETIRED_SESSIONS};
+            if self.retired.values().filter(|v|v.initial_quic==session.initial_quic).count()>=max{
+                if let Some(oldest)=self.retired.iter().filter(|(_,v)|v.initial_quic==session.initial_quic)
+                    .min_by_key(|(_,v)|v.expires).map(|(k,_)|k.clone()){
                     self.retired.remove(&oldest);
                 }
             }
             self.retired.insert(id.clone(),RetiredSession{
-                channel:session.channel.clone(),ids:session.ids.clone(),saw_offer:session.offer,
+                channel:session.channel.clone(),ids:session.ids.clone(),saw_offer:session.offer,initial_quic:session.initial_quic,
                 expires:now+SESSION_TTL,remaining:RETIRED_LATE_BUDGET,
             });
         }
@@ -315,8 +330,10 @@ impl Ledger {
             bail!("retired signal binding")
         }
         let valid=match m.kind{
-            ANSWER=>old.saw_offer && m.seq==0 && valid_sdp(&m.payload,ANSWER),
-            ICE=>old.saw_offer && m.seq>=1 && m.seq<=MAX_CANDIDATES as u32 && valid_ice(&m.payload),
+            ANSWER=>old.saw_offer && m.seq==0 && if old.initial_quic{initial_quic::hello(&m.payload,2)}else{valid_sdp(&m.payload,ANSWER)},
+            ICE=>old.saw_offer && m.seq>=1 && if old.initial_quic{
+                m.seq<=initial_quic::MAX_CANDIDATES as u32+2 && initial_quic::ice(&m.payload).is_some()
+            }else{m.seq<=MAX_CANDIDATES as u32 && valid_ice(&m.payload)},
             CLOSE=>m.seq<=MAX_CANDIDATES as u32+1 && m.payload.is_empty(),
             _=>false,
         };
@@ -362,7 +379,8 @@ impl Ledger {
             return false;
         }
         let duplicate = self.channels.iter()
-            .find(|(_, old)| old.role == c.role && old.id == c.id)
+            .find(|(_, old)| old.role == c.role && old.id == c.id
+                && old.capabilities&CAP_INITIAL_QUIC==c.capabilities&CAP_INITIAL_QUIC)
             .map(|(id, old)| (id.clone(), old.pk, old.cancel.clone()));
         if let Some((old_ch, old_pk, cancel)) = duplicate {
             // Only a fresh possession-proven controlled listener of exactly
@@ -375,8 +393,10 @@ impl Ledger {
             }
             self.disconnect(&old_ch, sk);
             cancel.notify_one(); // permit survives before the old task starts selecting
-        } else if self.channels.len() >= MAX_CHANNELS {
-            return false;
+        } else {
+            let initial=c.capabilities&CAP_INITIAL_QUIC!=0;
+            let max=if initial{MAX_INITIAL_CHANNELS}else{MAX_CHANNELS};
+            if self.channels.values().filter(|old|(old.capabilities&CAP_INITIAL_QUIC!=0)==initial).count()>=max{return false;}
         }
         self.channels.insert(ch, c);
         true
@@ -416,15 +436,21 @@ impl Ledger {
         {
             bail!("invalid open")
         }
-        if self.sessions.len() >= MAX_SESSIONS
+        let initial=initial_quic::purpose(&m.payload);
+        let max=if initial{MAX_INITIAL_SESSIONS}else{MAX_SESSIONS};
+        if self.sessions.values().filter(|s|s.initial_quic==initial).count() >= max
             || self.sessions.values().any(|s| s.channel[0] == m.channel)
         {
             bail!("session capacity")
         }
+        // Separate possession-proven signaling channel for QUIC means the
+        // existing RTC listener remains independently eligible, not replaced.
+        if initial!=(c.capabilities&CAP_INITIAL_QUIC!=0){bail!("initial QUIC channel purpose mismatch");}
         let Some((other_ch, other)) = self
             .channels
             .iter()
-            .find(|(_, x)| x.role == CONTROLLED && x.id == m.target_id)
+            .find(|(_, x)| x.role == CONTROLLED && x.id == m.target_id
+                && (x.capabilities&CAP_INITIAL_QUIC!=0)==initial)
             .map(|(k, v)| (k.clone(), v.clone()))
         else {
             bail!("target unavailable")
@@ -442,7 +468,11 @@ impl Ledger {
         // secret. A controlled endpoint must independently look it up in its
         // live authorized-session registry before accepting a candidate.
         let handover = m.payload.starts_with(HANDOVER_MAGIC);
-        let requested = if handover {
+        let requested = if initial{
+            let required=CAP_DURATION|CAP_INITIAL_QUIC;
+            if c.capabilities&other.capabilities&required!=required{bail!("initial QUIC capability unavailable");}
+            initial_quic::duration(&m.payload).ok_or_else(||hbb_common::anyhow::anyhow!("invalid initial QUIC duration"))?
+        }else if handover {
             let required = CAP_DURATION | CAP_HANDOVER;
             if m.payload.len() != HANDOVER_LEN
                 || c.capabilities & other.capabilities & required != required
@@ -473,7 +503,7 @@ impl Ledger {
             DEFAULT_ATTEMPT_MS
         };
         let duration_payload = |caps: u64| -> Bytes {
-            if handover {
+            if handover || initial {
                 // Both peers have the same negotiated capability, duration
                 // and purpose; the canonical frame signs the complete payload.
                 m.payload.clone()
@@ -531,6 +561,9 @@ impl Ledger {
                 ice: [0, 0],
                 offer: false,
                 answer: false,
+                initial_quic:initial,
+                quic_end:[false;2],
+                quic_ready:[false;2],
                 deadline: Instant::now() + SESSION_TTL,
             },
         );
@@ -565,26 +598,30 @@ impl Ledger {
         }
         match m.kind {
             OFFER => {
-                if i != 0 || s.offer || !valid_sdp(&m.payload, OFFER) {
+                if i != 0 || s.offer || !(if s.initial_quic{initial_quic::hello(&m.payload,1)}else{valid_sdp(&m.payload,OFFER)}) {
                     bail!("bad offer")
                 }
                 s.offer = true
             }
             ANSWER => {
-                if i != 1 || !s.offer || s.answer || !valid_sdp(&m.payload, ANSWER) {
+                if i != 1 || !s.offer || s.answer || !(if s.initial_quic{initial_quic::hello(&m.payload,2)}else{valid_sdp(&m.payload,ANSWER)}) {
                     bail!("bad answer")
                 }
                 s.answer = true
             }
             ICE => {
-                if !s.offer
-                    || (i == 1 && !s.answer)
-                    || s.ice[i] >= MAX_CANDIDATES
-                    || !valid_ice(&m.payload)
-                {
-                    bail!("bad ice")
+                if !s.offer || (i==1&&!s.answer){bail!("bad ice");}
+                if s.initial_quic {
+                    match initial_quic::ice(&m.payload) {
+                        Some(initial_quic::IceKind::Candidate) if !s.quic_end[i] && s.ice[i]<initial_quic::MAX_CANDIDATES=>{s.ice[i]+=1;}
+                        Some(initial_quic::IceKind::End) if !s.quic_end[i]=>{s.quic_end[i]=true;}
+                        Some(initial_quic::IceKind::Ready) if !s.quic_ready[i] && s.answer=>{s.quic_ready[i]=true;}
+                        _=>bail!("bad initial QUIC candidate or marker"),
+                    }
+                }else{
+                    if s.ice[i]>=MAX_CANDIDATES||!valid_ice(&m.payload){bail!("bad ice");}
+                    s.ice[i]+=1;
                 }
-                s.ice[i] += 1
             }
             CLOSE => {
                 if !m.payload.is_empty() {
@@ -842,7 +879,8 @@ impl Hub {
                             let valid_target=if m.kind==OPEN {
                                 let registered=self.registered(&m.target_id,CONTROLLED).await.ok();
                                 let lock=self.ledger.lock().await;
-                                registered.map_or(false,|pk|lock.channels.values().any(|c|c.role==CONTROLLED&&c.id==m.target_id&&c.pk==pk))
+                                registered.map_or(false,|pk|lock.channels.values().any(|c|c.role==CONTROLLED&&c.id==m.target_id&&c.pk==pk
+                                    &&c.capabilities&CAP_INITIAL_QUIC==channel.capabilities&CAP_INITIAL_QUIC))
                             } else {true};
                             let result=if valid_target {self.ledger.lock().await.dispatch(m,&self.sk)}else{Err(hbb_common::anyhow::anyhow!("target unavailable"))};
                             if result.is_err(){
@@ -869,7 +907,7 @@ pub(crate) async fn start(listener: TcpListener, pm: PeerMap, sk: sign::SecretKe
         sk,
         ledger: Mutex::new(Ledger::default()),
     });
-    let permits = Arc::new(Semaphore::new(MAX_CHANNELS + MAX_HANDSHAKES));
+    let permits = Arc::new(Semaphore::new(MAX_CHANNELS + MAX_INITIAL_CHANNELS + MAX_HANDSHAKES));
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
@@ -1086,6 +1124,158 @@ mod tests {
             format!("webrtc://{}",base64::encode(serde_json::json!({"type":kind,"sdp":"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 XX\r\n"}).to_string())).into_bytes().into()
         }
     }
+    #[test]
+    fn signed_initial_quic_and_legacy_rtc_coexist_without_protocol_confusion(){
+        assert!(valid_hello_capabilities(CAP_DURATION|CAP_INITIAL_QUIC));
+        assert!(!valid_hello_capabilities(CAP_INITIAL_QUIC));
+        assert!(!valid_hello_capabilities(CAP_DURATION|CAP_HANDOVER|CAP_INITIAL_QUIC));
+        let mut p=Pair::new();
+        let existing=p.open();
+        let aq=random_id();let bq=random_id();
+        let (at,mut ar)=mpsc::channel(32);let (bt,mut br)=mpsc::channel(32);
+        let mut ca=p.ledger.channels.get(&p.a).unwrap().clone();
+        ca.capabilities=CAP|CAP_DURATION|CAP_INITIAL_QUIC;ca.tx=at;ca.cancel=Arc::new(Notify::new());ca.next=0;ca.opened=false;
+        let mut cb=p.ledger.channels.get(&p.b).unwrap().clone();
+        cb.capabilities=CAP|CAP_DURATION|CAP_INITIAL_QUIC;cb.tx=bt;cb.cancel=Arc::new(Notify::new());cb.next=0;cb.opened=false;
+        assert!(p.ledger.register(aq.clone(),ca,&p.sk));
+        assert!(p.ledger.register(bq.clone(),cb,&p.sk));
+        assert!(p.ledger.channels.contains_key(&p.a)&&p.ledger.channels.contains_key(&p.b));
+        let opener=signed(RtcControl{version:VERSION,kind:OPEN,peer_id:"controller1".into(),target_id:"controlled1".into(),role:CONTROLLER,channel:aq.clone(),nonce:random_id(),payload:b"ZZQI\0\0\x27\x10".to_vec().into(),..Default::default()},&p.a_sk);
+        p.ledger.dispatch(opener,&p.sk).unwrap();
+        let ai=ar.try_recv().unwrap();let bi=br.try_recv().unwrap();
+        assert!(verify(&ai,&p.pk)&&verify(&bi,&p.pk));
+        assert_eq!(ai.payload.as_ref(),b"ZZQI\0\0\x27\x10");assert_eq!(ai.session,bi.session);
+        let session=ai.session.clone();
+        assert_ne!(existing,session);
+        let wire=|kind,role,seq,payload:Bytes,session:&Bytes|{
+            let (ch,other,peer,target,key)=if role==CONTROLLER{(&aq,&bq,"controller1","controlled1",&p.a_sk)}else{(&bq,&aq,"controlled1","controller1",&p.b_sk)};
+            signed(RtcControl{version:VERSION,kind,role,seq,channel:ch.clone(),other_channel:other.clone(),peer_id:peer.into(),target_id:target.into(),session:session.clone(),payload,..Default::default()},key)
+        };
+        fn qhello(role:u8)->Bytes{
+            let mut h=b"ZZQH".to_vec();h.push(role);
+            for f in [b"abcd".as_slice(),b"abcdefghijklmnopqrstuv".as_slice(),&[0x30;32]]{h.extend((f.len() as u16).to_be_bytes());h.extend(f);}
+            h.into()
+        }
+        assert!(p.ledger.dispatch(wire(OFFER,CONTROLLER,0,Pair::sdp("offer"),&session),&p.sk).is_err());
+        assert!(p.ledger.dispatch(wire(OFFER,CONTROLLER,0,qhello(1),&existing),&p.sk).is_err());
+        p.ledger.dispatch(wire(OFFER,CONTROLLER,0,qhello(1),&session),&p.sk).unwrap();
+        assert!(verify(&br.try_recv().unwrap(),&p.ledger.channels.get(&aq).unwrap().pk));
+        p.ledger.dispatch(wire(ANSWER,CONTROLLED,0,qhello(2),&session),&p.sk).unwrap();
+        assert!(verify(&ar.try_recv().unwrap(),&p.ledger.channels.get(&bq).unwrap().pk));
+        let candidate=Bytes::from_static(b"ZZQCabc 1 udp 100 93.184.216.34 32000 typ srflx");
+        let private=Bytes::from_static(b"ZZQCabc 1 udp 100 10.0.0.1 32000 typ host");
+        assert!(p.ledger.dispatch(wire(ICE,CONTROLLER,1,private,&session),&p.sk).is_err());
+        p.ledger.dispatch(wire(ICE,CONTROLLER,1,candidate.clone(),&session),&p.sk).unwrap();
+        p.ledger.dispatch(wire(ICE,CONTROLLER,2,Bytes::from_static(b"ZZQE"),&session),&p.sk).unwrap();
+        assert!(p.ledger.dispatch(wire(ICE,CONTROLLER,3,candidate,&session),&p.sk).is_err());
+        p.ledger.dispatch(wire(ICE,CONTROLLER,3,Bytes::from_static(b"ZZQR"),&session),&p.sk).unwrap();
+        assert!(p.ledger.dispatch(wire(ICE,CONTROLLER,4,Bytes::from_static(b"ZZQR"),&session),&p.sk).is_err());
+        p.ledger.dispatch(wire(CLOSE,CONTROLLER,4,Bytes::new(),&session),&p.sk).unwrap();
+        assert!(p.ledger.sessions.contains_key(&existing));
+        assert!(!p.ledger.sessions.contains_key(&session));
+        // Exactly bound retired initial signals won't affect live RTC.
+        p.ledger.dispatch(wire(ICE,CONTROLLED,1,Bytes::from_static(b"ZZQE"),&session),&p.sk).unwrap();
+        assert!(p.ledger.sessions.contains_key(&existing));
+    }
+    #[tokio::test]
+    #[ignore="explicit isolated loopback initial QUIC WSS interoperability fixture"]
+    async fn initial_quic_loopback_hub_fixture(){
+        assert_eq!(std::env::var("ZZDESK_QA_INITIAL_LOOPBACK").as_deref(),Ok("1"));
+        let dir=std::path::PathBuf::from(std::env::var("ZZDESK_QA_INITIAL_DIR").expect("fixture directory"));
+        assert!(dir.is_absolute()&&dir.is_dir());
+        assert!(dir.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("initial-wss-fixture-")));
+        let ready=dir.join("ready.json");let done=dir.join("done");
+        assert!(!ready.exists()&&!done.exists(),"use a fresh isolated directory");
+        sodiumoxide::init().unwrap();
+        let tmp=tempfile::tempdir().unwrap();
+        let db=tmp.path().join("initial-quic-wss.sqlite");
+        let mut pm=PeerMap::isolated_test_map(db.to_str().unwrap()).await.unwrap();
+        let (ap,ask)=sign::gen_keypair();let (bp,bsk)=sign::gen_keypair();let (root,root_sk)=sign::gen_keypair();
+        let aid="qa-initial-controller";let bid="qa-initial-controlled";
+        for (id,pk,n) in [(aid,ap,1u8),(bid,bp,2u8)]{
+            let peer=pm.get_or(id).await;
+            assert_eq!(pm.update_pk(id.into(),peer,"127.0.0.1:42111".parse().unwrap(),
+                vec![n;16].into(),pk.0.to_vec().into(),"127.0.0.1".into()).await,
+                hbb_common::rendezvous_proto::register_pk_response::Result::OK);
+        }
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
+        // Ephemeral test keys are never printed or put in production DB.
+        let info=serde_json::json!({
+            "ws":addr.to_string(),"root":base64::encode(root.0),
+            "controller_id":aid,"controller_pk":base64::encode(ap.0),"controller_sk":base64::encode(ask.0),
+            "controlled_id":bid,"controlled_pk":base64::encode(bp.0),"controlled_sk":base64::encode(bsk.0)
+        });
+        std::fs::write(&ready,serde_json::to_vec(&info).unwrap()).unwrap();
+        let mut tick=tokio::time::interval(Duration::from_millis(100));
+        let deadline=Instant::now()+Duration::from_secs(120);
+        let mut accepted=0;
+        while Instant::now()<deadline&&!done.exists(){
+            tokio::select!{
+                _=tick.tick()=>{},
+                result=listener.accept(),if accepted<8=>{
+                    let (socket,_)=result.unwrap();accepted+=1;
+                    let h=hub.clone();tokio::spawn(async move{let _=h.serve(socket).await;});
+                }
+            }
+        }
+        assert!(done.exists(),"isolated initial QUIC client did not finish");
+        assert!(accepted>=2,"fixture never authenticated peers");
+    }
+    #[tokio::test]
+    async fn initial_quic_real_websocket_signaling_channel_keeps_existing_listener(){
+        sodiumoxide::init().unwrap();
+        let tmp=tempfile::tempdir().unwrap();
+        let db=tmp.path().join("initial-quic.sqlite");
+        let mut pm=PeerMap::isolated_test_map(db.to_str().unwrap()).await.unwrap();
+        let (ap,ask)=sign::gen_keypair();let (bp,bsk)=sign::gen_keypair();
+        let (root,root_sk)=sign::gen_keypair();
+        let aid="qa-initial-controller";let bid="qa-initial-controlled";
+        for (id,pk,n) in [(aid,ap,1u8),(bid,bp,2u8)]{
+            let peer=pm.get_or(id).await;
+            assert_eq!(pm.update_pk(id.into(),peer,"127.0.0.1:42111".parse().unwrap(),
+                vec![n;16].into(),pk.0.to_vec().into(),"127.0.0.1".into()).await,
+                hbb_common::rendezvous_proto::register_pk_response::Result::OK);
+        }
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
+        let copy=hub.clone();
+        let accept=tokio::spawn(async move{
+            for _ in 0..4{
+                let (sock,_)=listener.accept().await.unwrap();
+                let h=copy.clone();tokio::spawn(async move{let _=h.serve(sock).await;});
+            }
+        });
+        let join=|id:&'static str,role,sk:sign::SecretKey,caps:u64|async move{
+            let sock=TcpStream::connect(addr).await.unwrap();
+            let (mut ws,_)=tokio_tungstenite::client_async(format!("ws://{addr}/ws/rtc"),sock).await.unwrap();
+            send_control(&mut ws,RtcControl{version:VERSION,kind:HELLO,role,peer_id:id.into(),nonce:random_id(),capabilities:caps,..Default::default()}).await.unwrap();
+            let challenge=read_control(&mut ws).await.unwrap();assert_eq!(challenge.kind,CHALLENGE);assert!(verify(&challenge,&root));
+            let prove=signed(RtcControl{kind:PROVE,..challenge},&sk);send_control(&mut ws,prove.clone()).await.unwrap();
+            let ready=read_control(&mut ws).await.unwrap();assert_eq!(ready.kind,READY);assert!(verify(&ready,&root));
+            (ws,prove.channel)
+        };
+        let (mut b,bc)=join(bid,CONTROLLED,bsk.clone(),CAP_DURATION).await;
+        let (mut bq,bqc)=join(bid,CONTROLLED,bsk.clone(),CAP_DURATION|CAP_INITIAL_QUIC).await;
+        let (mut a,ac)=join(aid,CONTROLLER,ask.clone(),CAP_DURATION).await;
+        let (mut aq,aqc)=join(aid,CONTROLLER,ask.clone(),CAP_DURATION|CAP_INITIAL_QUIC).await;
+        assert_ne!(bc,bqc);assert_ne!(ac,aqc);
+        let open=signed(RtcControl{version:VERSION,kind:OPEN,role:CONTROLLER,peer_id:aid.into(),target_id:bid.into(),channel:ac.clone(),nonce:random_id(),..Default::default()},&ask);
+        send_control(&mut a,open).await.unwrap();
+        let ai=read_control(&mut a).await.unwrap();let bi=read_control(&mut b).await.unwrap();
+        assert_eq!(ai.session,bi.session);
+        let initial=signed(RtcControl{version:VERSION,kind:OPEN,role:CONTROLLER,peer_id:aid.into(),target_id:bid.into(),channel:aqc.clone(),nonce:random_id(),payload:b"ZZQI\0\0\x27\x10".to_vec().into(),..Default::default()},&ask);
+        send_control(&mut aq,initial).await.unwrap();
+        let aqi=read_control(&mut aq).await.unwrap();let bqi=read_control(&mut bq).await.unwrap();
+        assert_eq!(aqi.kind,INVITE);assert_eq!(aqi.session,bqi.session);assert_ne!(aqi.session,ai.session);
+        assert_eq!(aqi.other_channel,bqc);
+        assert_eq!(hub.ledger.lock().await.sessions.len(),2);
+        let close=signed(RtcControl{version:VERSION,kind:CLOSE,role:CONTROLLER,peer_id:aid.into(),target_id:bid.into(),channel:aqc.clone(),other_channel:bqc.clone(),session:aqi.session.clone(),..Default::default()},&ask);
+        send_control(&mut aq,close).await.unwrap();let closed=read_control(&mut bq).await.unwrap();assert_eq!(closed.kind,CLOSE);
+        assert!(hub.ledger.lock().await.sessions.contains_key(&ai.session));
+        a.close(None).await.unwrap();b.close(None).await.unwrap();aq.close(None).await.unwrap();bq.close(None).await.unwrap();
+        accept.await.unwrap();
+    }
     #[tokio::test]
     async fn controlled_reconnect_retires_old_generation_and_pending_session() {
         let mut p = Pair::new();
@@ -1114,6 +1304,38 @@ mod tests {
         timeout(Duration::from_millis(100),old.cancel.notified()).await.unwrap();
         p.ledger.disconnect(&p.b,&p.sk); // delayed cleanup from old task
         assert!(p.ledger.channels.contains_key(&replacement_id));
+    }
+    #[test]
+    fn initial_quic_capacity_preserves_legacy_budgets() {
+        let mut p=Pair::new();
+        let template=p.ledger.channels.get(&p.b).unwrap().clone();
+        let mut receivers=Vec::new();
+        for n in 0..MAX_INITIAL_CHANNELS {
+            let (tx,rx)=mpsc::channel(1);receivers.push(rx);
+            let c=Channel{id:format!("initial-capacity-{n}"),capabilities:CAP|CAP_DURATION|CAP_INITIAL_QUIC,tx,
+                cancel:Arc::new(Notify::new()),..template.clone()};
+            assert!(p.ledger.register(random_id(),c,&p.sk));
+        }
+        let (tx,rx)=mpsc::channel(1);receivers.push(rx);
+        assert!(!p.ledger.register(random_id(),Channel{id:"initial-over-cap".into(),capabilities:CAP|CAP_DURATION|CAP_INITIAL_QUIC,tx,
+            cancel:Arc::new(Notify::new()),..template.clone()},&p.sk));
+        for n in 2..MAX_CHANNELS {
+            let (tx,rx)=mpsc::channel(1);receivers.push(rx);
+            assert!(p.ledger.register(random_id(),Channel{id:format!("legacy-capacity-{n}"),tx,
+                cancel:Arc::new(Notify::new()),..template.clone()},&p.sk));
+        }
+        assert_eq!(p.ledger.channels.len(),MAX_CHANNELS+MAX_INITIAL_CHANNELS);
+        let (tx,rx)=mpsc::channel(1);receivers.push(rx);
+        assert!(!p.ledger.register(random_id(),Channel{id:"legacy-over-cap".into(),tx,
+            cancel:Arc::new(Notify::new()),..template},&p.sk));
+        // Even when every new-purpose pending slot is occupied, legacy OPEN
+        // may use its original allowance. Synthetic slots never route data.
+        for n in 0..MAX_INITIAL_SESSIONS {
+            p.ledger.sessions.insert(random_id(),Session{channel:[random_id(),random_id()],ids:[format!("a{n}"),format!("b{n}")],
+                seq:[0,0],ice:[0,0],offer:false,answer:false,initial_quic:true,quic_end:[false;2],quic_ready:[false;2],deadline:Instant::now()+SESSION_TTL});
+        }
+        let old=p.open();assert!(p.ledger.sessions.get(&old).is_some_and(|s|!s.initial_quic));
+        assert_eq!(p.ledger.sessions.len(),MAX_INITIAL_SESSIONS+1);
     }
     #[test]
     fn full_ledger_allows_proven_replacement_without_expanding_capacity() {
