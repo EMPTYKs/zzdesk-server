@@ -1,5 +1,13 @@
 # ZZDesk Server
 
+> **项目来源 / Upstream attribution**
+>
+> ZZDesk Server 是基于 [RustDesk Server](https://github.com/rustdesk/rustdesk-server) 开发并独立维护的开源衍生项目，并非 RustDesk 官方服务端，也不代表原项目的认可或支持。感谢原项目及其所有贡献者。上游代码版权归原权利人所有，第三方组件遵循各自的许可证和版权声明。
+>
+> 本项目已对上游代码进行修改，包括 TLS/WSS 接入、签名连接协调、直连安全策略及部署配置等。版本 1.0.3（2026-12-30）的修改记录见 [CHANGELOG-1.0.3](docs/CHANGELOG-1.0.3.md)。ZZDesk Server 依照 [GNU AGPL-3.0](LICENSE) 分发；对应客户端源码见 [ZZDesk](https://github.com/EMPTYKs/zzdesk)。
+>
+> ZZDesk Server is an independently maintained fork of RustDesk Server, not an official RustDesk release or an endorsed product. We thank the upstream authors and contributors. Upstream copyrights and applicable third-party licenses remain in effect. See the linked changelog and license for modification history and distribution terms.
+
 TLS / WSS / WebRTC：[部署、证书续期及客户端接入](docs/tls-webrtc-deployment.md) · [签名协议](docs/rtc-control-v1.md) · [服务端公钥迁移](docs/key-migration.md) · [UDP/IPv6 安全打洞](docs/udp-punch-security.md)（新部署使用 deploy/tls 示例，现有安装增量适配）。
 
 ZZDesk Server 为自建远程桌面提供设备注册、连接协调和流量中继。两台设备通过 ID 建立连接时，服务端会协助它们尝试直连。直连失败时，会话可通过中继服务器转发。
