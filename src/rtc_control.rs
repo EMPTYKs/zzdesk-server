@@ -10,7 +10,7 @@ use hbb_common::{
 };
 use sodiumoxide::{crypto::sign, randombytes};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -70,6 +70,36 @@ const ICE: u32 = 9;
 const CLOSE: u32 = 10;
 const ERROR: u32 = 11;
 const PING: u32 = 12;
+// Independent signed enrollment, strictly before normal CHALLENGE/PROVE.
+// No additional HELLO flags: a registered client follows the unchanged path.
+const ENROLL_CHALLENGE: u32 = 20;
+const ENROLL_PROVE: u32 = 21;
+const ENROLL_READY: u32 = 22;
+const ENROLL_PURPOSE: &[u8; 4] = b"ZRE1";
+const ENROLL_TIMEOUT: Duration = Duration::from_secs(3);
+fn mobile_auto_id(id: &str) -> bool {
+    id.len() == 10 && id.bytes().all(|c| c.is_ascii_digit())
+        && id.parse::<u32>().is_ok_and(|v| (1_000_000_000..2_000_000_000).contains(&v))
+}
+#[derive(Default)]
+struct EnrollmentBudget {
+    attempts: VecDeque<(Instant, String)>,
+}
+impl EnrollmentBudget {
+    fn allow(&mut self, id: &str, now: Instant) -> bool {
+        self.attempts.retain(|(at, _)| now.saturating_duration_since(*at)<Duration::from_secs(86400));
+        // The existing private WSS listener sees the reverse proxy, not a trustworthy public
+        // source address. Never trust caller X-Forwarded-For. A strict shared budget bounds
+        // requests and persistent rows even if identifiers and source networks are rotated.
+        if self.attempts.len()>=256
+            || self.attempts.iter().filter(|(at,_)|now.saturating_duration_since(*at)<Duration::from_secs(60)).count()>=16
+            || self.attempts.iter().any(|(at,prior)|prior==id && now.saturating_duration_since(*at)<Duration::from_secs(5)) {
+            return false;
+        }
+        self.attempts.push_back((now,id.to_owned()));
+        true
+    }
+}
 const CONTROLLER: u32 = 1;
 const CONTROLLED: u32 = 2;
 const MAX_CHANNELS: usize = 512;
@@ -279,6 +309,8 @@ struct Hub {
     sk: sign::SecretKey,
     pm: PeerMap,
     ledger: Mutex<Ledger>,
+    enrollment_enabled: bool,
+    enrollment_budget: Mutex<EnrollmentBudget>,
 }
 impl Ledger {
     fn error(&self, channel: &Bytes, session: Bytes, reason: &str, sk: &sign::SecretKey) {
@@ -766,6 +798,65 @@ impl Hub {
             _ => bail!("invalid RTC identity role"),
         }
     }
+    /// Enrollment is opt-in and only accepts unused random-mobile identity IDs. It cannot
+    /// modify an existing registration, control a device, or occupy an RTC channel.
+    async fn enroll_mobile_controller(&self, ws: &mut Ws, hello: &RtcControl) -> ResultType<()> {
+        if !self.enrollment_enabled || hello.role!=CONTROLLER || !mobile_auto_id(&hello.peer_id) || hello.capabilities & CAP_DURATION == 0
+            || self.pm.db.get_peer(&hello.peer_id).await?.is_some()
+            || self.pm.get_in_memory(&hello.peer_id).await.is_some() {
+            bail!("controller not enrolled");
+        }
+        if !self.enrollment_budget.lock().await.allow(&hello.peer_id,Instant::now()) {
+            bail!("controller enrollment rate");
+        }
+        let challenge=signed(RtcControl{
+            version:VERSION,kind:ENROLL_CHALLENGE,peer_id:hello.peer_id.clone(),role:CONTROLLER,
+            nonce:hello.nonce.clone(),channel:random_id(),challenge:random_id(),
+            payload:Bytes::from_static(ENROLL_PURPOSE),capabilities:CAP|hello.capabilities,
+            ..Default::default()
+        },&self.sk);
+        // Per-connection unpredictable challenge, never stored globally or reissued.
+        timeout(ENROLL_TIMEOUT,send_control(ws,challenge.clone())).await??;
+        let prove=timeout(ENROLL_TIMEOUT,read_control(ws)).await??;
+        // Payload: fixed purpose || exact mobile UUID (= durable pubkey) || client-selected
+        // WSS endpoint SHA256. Endpoint hash is only echoed/signed, never trusted as a URL/scope.
+        if prove.payload.len()!=4+32+32 || &prove.payload[..4]!=ENROLL_PURPOSE
+            || prove.peer_pk.len()!=32 || prove.payload[4..36]!=prove.peer_pk[..] {
+            bail!("controller enrollment format");
+        }
+        let pk=sign::PublicKey::from_slice(&prove.peer_pk)
+            .ok_or_else(||hbb_common::anyhow::anyhow!("controller enrollment invalid key"))?;
+        let expected=RtcControl{kind:ENROLL_PROVE,peer_pk:prove.peer_pk.clone(),payload:prove.payload.clone(),..challenge};
+        if signing_bytes(&prove)!=signing_bytes(&expected) || !verify(&prove,&pk) {
+            bail!("controller enrollment proof rejected");
+        }
+        // Bound the entire enrollment-only critical section, including lock
+        // wait and database IO. Transaction drop rolls back if interrupted;
+        // a committed exact identity is harmless if receipt transmission fails.
+        timeout(ENROLL_TIMEOUT,async{
+            let _registration=self.pm.registration_lock(&hello.peer_id).lock_owned().await;
+            // Refuse stale native cache entries. If a concurrent native register finished first,
+            // canonical matching UUID/key is the only acceptable idempotent outcome.
+            if let Some(cached)=self.pm.get_in_memory(&hello.peer_id).await {
+                let row=self.pm.db.get_peer(&hello.peer_id).await?
+                    .ok_or_else(||hbb_common::anyhow::anyhow!("controller enrollment native cache inconsistent"))?;
+                let cached=cached.read().await;
+                if cached.guid!=row.guid || cached.uuid.as_ref()!=pk.as_ref() || cached.pk.as_ref()!=pk.as_ref()
+                    || row.status==Some(0) {
+                    bail!("controller enrollment native cache conflict");
+                }
+            }
+            self.pm.db.enroll_rtc_mobile_controller(&hello.peer_id,pk.as_ref()).await?;
+            if self.registered(&hello.peer_id,CONTROLLER).await?!=pk {
+                bail!("controller enrollment canonical mismatch");
+            }
+            Ok::<(),hbb_common::anyhow::Error>(())
+        }).await??;
+        // Receipt is separate from ordinary auth; only the normal proof can become an RTC channel.
+        send_control(ws,signed(RtcControl{kind:ENROLL_READY,..prove},&self.sk)).await?;
+        Ok(())
+    }
+
     async fn serve(self: Arc<Self>, stream: TcpStream) -> ResultType<()> {
         let cfg = tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME))
@@ -807,7 +898,17 @@ impl Hub {
         {
             bail!("invalid hello")
         }
-        let pk = self.registered(&hello.peer_id,hello.role).await?;
+        let pk = match self.registered(&hello.peer_id,hello.role).await {
+            Ok(pk)=>pk,
+            Err(failure) if hello.role==CONTROLLER && self.enrollment_enabled && hello.capabilities & CAP_DURATION != 0 => {
+                // A disabled, inconsistent, or already-enrolled identity must never get a
+                // replacement challenge. enroll_mobile_controller requires absence of any row.
+                if self.pm.db.get_peer(&hello.peer_id).await?.is_some() {return Err(failure);}
+                self.enroll_mobile_controller(&mut ws,&hello).await?;
+                self.registered(&hello.peer_id,hello.role).await?
+            }
+            Err(failure)=>return Err(failure),
+        };
         let ch = random_id();
         let challenge = signed(
             RtcControl {
@@ -902,10 +1003,13 @@ impl Hub {
     }
 }
 pub(crate) async fn start(listener: TcpListener, pm: PeerMap, sk: sign::SecretKey) {
+    let enrollment_enabled=pm.controller_enrollment_enabled;
     let hub = Arc::new(Hub {
         pm,
         sk,
         ledger: Mutex::new(Ledger::default()),
+        enrollment_enabled,
+        enrollment_budget: Mutex::new(EnrollmentBudget::default()),
     });
     let permits = Arc::new(Semaphore::new(MAX_CHANNELS + MAX_INITIAL_CHANNELS + MAX_HANDSHAKES));
     loop {
@@ -931,6 +1035,174 @@ pub(crate) async fn start(listener: TcpListener, pm: PeerMap, sk: sign::SecretKe
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore="explicit isolated verified TLS controller enrollment fixture"]
+    async fn mobile_enrollment_loopback_hub_fixture() {
+        assert_eq!(std::env::var("ZZDESK_QA_ENROLLMENT").as_deref(),Ok("1"));
+        let dir=std::path::PathBuf::from(std::env::var("ZZDESK_QA_ENROLL_DIR").unwrap());
+        assert!(dir.is_absolute()&&dir.is_dir()&&dir.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("enrollment-wss-fixture-")));
+        let ready=dir.join("ready.json");let done=dir.join("done");
+        assert!(!ready.exists()&&!done.exists());
+        sodiumoxide::init().unwrap();
+        let tmp=tempfile::tempdir().unwrap();let db=tmp.path().join("enrollment-wss.sqlite");
+        let mut pm=PeerMap::isolated_test_map(db.to_str().unwrap()).await.unwrap();
+        let (bp,bsk)=sign::gen_keypair();let (root,root_sk)=sign::gen_keypair();
+        let aid="1234567890";let bid="qa-enrollment-host";
+        let peer=pm.get_or(bid).await;
+        assert_eq!(pm.update_pk(bid.into(),peer,"127.0.0.1:42111".parse().unwrap(),
+            vec![2;16].into(),bp.0.to_vec().into(),"127.0.0.1".into()).await,
+            hbb_common::rendezvous_proto::register_pk_response::Result::OK);
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default()),enrollment_enabled:true,enrollment_budget:Mutex::new(EnrollmentBudget::default())});
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
+        let info=serde_json::json!({"ws":addr.to_string(),"root":base64::encode(root.0),"controlled_id":bid,
+            "controlled_pk":base64::encode(bp.0),"controlled_sk":base64::encode(bsk.0),"controller_id":aid});
+        std::fs::write(&ready,serde_json::to_vec(&info).unwrap()).unwrap();
+        let mut tick=tokio::time::interval(Duration::from_millis(100));
+        let deadline=Instant::now()+Duration::from_secs(120);
+        while Instant::now()<deadline&&!done.exists(){
+            tokio::select! {
+                _=tick.tick()=>{},
+                result=listener.accept()=>{let(sock,_)=result.unwrap();let h=hub.clone();tokio::spawn(async move{if let Err(e)=h.serve(sock).await {eprintln!("fixture signaling failed: {e}");}});}
+            }
+        }
+        assert!(done.exists(),"isolated client did not finish");
+        assert!(hub.pm.db.get_peer(aid).await.unwrap().is_some());
+        assert!(hub.registered(aid,CONTROLLED).await.is_err());
+    }
+    #[tokio::test]
+    async fn fresh_mobile_controller_enrollment_then_invitation() {
+        sodiumoxide::init().unwrap();
+        let tmp=tempfile::tempdir().unwrap();
+        let db=tmp.path().join("controller-enrollment.sqlite");
+        let mut pm=PeerMap::isolated_test_map(db.to_str().unwrap()).await.unwrap();
+        let (ap,ask)=sign::gen_keypair();let (bp,bsk)=sign::gen_keypair();let (root,root_sk)=sign::gen_keypair();
+        let aid="1234567890";let bid="existing-host";
+        let peer=pm.get_or(bid).await;
+        assert_eq!(pm.update_pk(bid.into(),peer,"127.0.0.1:42111".parse().unwrap(),
+            vec![2;16].into(),bp.0.to_vec().into(),"127.0.0.1".into()).await,hbb_common::rendezvous_proto::register_pk_response::Result::OK);
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default()),enrollment_enabled:true,enrollment_budget:Mutex::new(EnrollmentBudget::default())});
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
+        let copy=hub.clone();
+        let accept=tokio::spawn(async move{loop{let (sock,_)=listener.accept().await.unwrap();let h=copy.clone();tokio::spawn(async move{let _=h.serve(sock).await;});}});
+        let connect=|id:&'static str,role|async move{
+            let sock=TcpStream::connect(addr).await.unwrap();
+            let (mut ws,_)=tokio_tungstenite::client_async(format!("ws://{addr}/ws/rtc"),sock).await.unwrap();
+            send_control(&mut ws,RtcControl{version:VERSION,kind:HELLO,role,peer_id:id.into(),nonce:random_id(),capabilities:CAP_DURATION,..Default::default()}).await.unwrap();
+            ws
+        };
+        let mut b=connect(bid,CONTROLLED).await;
+        let bc=read_control(&mut b).await.unwrap();assert_eq!(bc.kind,CHALLENGE);assert!(verify(&bc,&root));
+        send_control(&mut b,signed(RtcControl{kind:PROVE,..bc},&bsk)).await.unwrap();
+        assert_eq!(read_control(&mut b).await.unwrap().kind,READY);
+        let mut a=connect(aid,CONTROLLER).await;
+        let ec=read_control(&mut a).await.unwrap();assert_eq!(ec.kind,ENROLL_CHALLENGE);assert!(verify(&ec,&root));
+        assert_eq!(ec.payload.as_ref(),ENROLL_PURPOSE);
+        assert!(hub.pm.db.get_peer(aid).await.unwrap().is_none());
+        let mut payload=ENROLL_PURPOSE.to_vec();payload.extend_from_slice(ap.as_ref());payload.extend_from_slice(&[7u8;32]);
+        let proof=signed(RtcControl{kind:ENROLL_PROVE,peer_pk:ap.0.to_vec().into(),payload:payload.into(),..ec},&ask);
+        send_control(&mut a,proof.clone()).await.unwrap();
+        let er=read_control(&mut a).await.unwrap();assert_eq!(er.kind,ENROLL_READY);assert!(verify(&er,&root));
+        assert_eq!(signing_bytes(&er),signing_bytes(&RtcControl{kind:ENROLL_READY,..proof.clone()}));
+        let row=hub.pm.db.get_peer(aid).await.unwrap().unwrap();
+        assert_eq!(row.uuid,ap.0);assert_eq!(row.pk,ap.0);assert!(hub.pm.get_in_memory(aid).await.is_none());
+        assert!(hub.registered(aid,CONTROLLED).await.is_err());
+        let ac=read_control(&mut a).await.unwrap();assert_eq!(ac.kind,CHALLENGE);assert!(verify(&ac,&root));
+        let channel=ac.channel.clone();
+        send_control(&mut a,signed(RtcControl{kind:PROVE,..ac},&ask)).await.unwrap();
+        let ready=read_control(&mut a).await.unwrap();assert_eq!(ready.kind,READY);assert!(verify(&ready,&root));
+        send_control(&mut a,signed(RtcControl{version:VERSION,kind:OPEN,role:CONTROLLER,peer_id:aid.into(),target_id:bid.into(),channel,nonce:random_id(),..Default::default()},&ask)).await.unwrap();
+        let ai=read_control(&mut a).await.unwrap();let bi=read_control(&mut b).await.unwrap();
+        assert_eq!(ai.kind,INVITE);assert_eq!(bi.kind,INVITE);assert_eq!(ai.session,bi.session);
+        let mut repeat=connect(aid,CONTROLLER).await;
+        assert_eq!(read_control(&mut repeat).await.unwrap().kind,CHALLENGE);
+        assert_eq!(hub.pm.db.enroll_rtc_mobile_controller(aid,ap.as_ref()).await.unwrap(),row.guid);
+        assert!(hub.pm.db.enroll_rtc_mobile_controller(aid,bp.as_ref()).await.is_err());
+        let mut replay=connect("1234567891",CONTROLLER).await;assert_eq!(read_control(&mut replay).await.unwrap().kind,ENROLL_CHALLENGE);
+        send_control(&mut replay,proof).await.unwrap();
+        assert!(timeout(Duration::from_secs(3),read_control(&mut replay)).await.unwrap().is_err());
+        assert!(hub.pm.db.get_peer("1234567891").await.unwrap().is_none());
+        let mut fake=connect("1234567892",CONTROLLED).await;
+        assert!(timeout(Duration::from_secs(3),read_control(&mut fake)).await.unwrap().is_err());
+        assert!(hub.pm.db.get_peer("1234567892").await.unwrap().is_none());
+        let mut reserved=connect(aid,CONTROLLER).await;
+        let canonical=read_control(&mut reserved).await.unwrap();
+        assert_eq!(canonical.kind,CHALLENGE);
+        send_control(&mut reserved,signed(RtcControl{kind:PROVE,..canonical},&bsk)).await.unwrap();
+        assert!(timeout(Duration::from_secs(3),read_control(&mut reserved)).await.unwrap().is_err());
+        // Old caps cannot opt into registration.
+        let sock=TcpStream::connect(addr).await.unwrap();
+        let (mut old,_)=tokio_tungstenite::client_async(format!("ws://{addr}/ws/rtc"),sock).await.unwrap();
+        send_control(&mut old,RtcControl{version:VERSION,kind:HELLO,role:CONTROLLER,peer_id:"1234567893".into(),nonce:random_id(),..Default::default()}).await.unwrap();
+        assert!(timeout(Duration::from_secs(3),read_control(&mut old)).await.unwrap().is_err());
+        assert!(hub.pm.db.get_peer("1234567893").await.unwrap().is_none());
+        let mut expires=connect("1234567894",CONTROLLER).await;
+        assert_eq!(read_control(&mut expires).await.unwrap().kind,ENROLL_CHALLENGE);
+        let mut concurrent=connect("1234567894",CONTROLLER).await;
+        assert!(timeout(Duration::from_secs(3),read_control(&mut concurrent)).await.unwrap().is_err());
+        assert!(timeout(Duration::from_secs(4),read_control(&mut expires)).await.unwrap().is_err());
+        assert!(hub.pm.db.get_peer("1234567894").await.unwrap().is_none());
+        let disabled="1234567895";
+        hub.pm.db.enroll_rtc_mobile_controller(disabled,ap.as_ref()).await.unwrap();
+        use sqlx::Connection as _;
+        let mut conn=sqlx::SqliteConnection::connect(db.to_str().unwrap()).await.unwrap();
+        sqlx::query("update peer set status=0 where id=?").bind(disabled).execute(&mut conn).await.unwrap();
+        assert!(hub.pm.db.enroll_rtc_mobile_controller(disabled,ap.as_ref()).await.is_err());
+        let mut denied=connect(disabled,CONTROLLER).await;
+        assert!(timeout(Duration::from_secs(3),read_control(&mut denied)).await.unwrap().is_err());
+        assert_eq!(hub.pm.db.get_peer(disabled).await.unwrap().unwrap().status,Some(0));
+        // Hold one native-registration stripe. New enrollment must time out,
+        // while another stripe and existing canonical authentication continue.
+        let blocked_id="1234567896";
+        let lock=hub.pm.registration_lock(blocked_id);
+        assert!(Arc::ptr_eq(&lock,&hub.pm.registration_lock(blocked_id)));
+        let _held=lock.clone().lock_owned().await;
+        assert!(timeout(Duration::from_millis(20),lock.clone().lock_owned()).await.is_err());
+        let mut blocked=connect(blocked_id,CONTROLLER).await;
+        let ec=read_control(&mut blocked).await.unwrap();
+        assert_eq!(ec.kind,ENROLL_CHALLENGE);
+        let mut payload=ENROLL_PURPOSE.to_vec();payload.extend_from_slice(ap.as_ref());payload.extend_from_slice(&[9;32]);
+        send_control(&mut blocked,signed(RtcControl{kind:ENROLL_PROVE,peer_pk:ap.0.to_vec().into(),payload:payload.clone().into(),..ec},&ask)).await.unwrap();
+        let free_id=(1234567990..1234568090).map(|i|i.to_string())
+            .find(|id|!Arc::ptr_eq(&lock,&hub.pm.registration_lock(id))).unwrap();
+        let sock=TcpStream::connect(addr).await.unwrap();
+        let(mut free,_)=tokio_tungstenite::client_async(format!("ws://{addr}/ws/rtc"),sock).await.unwrap();
+        send_control(&mut free,RtcControl{version:VERSION,kind:HELLO,role:CONTROLLER,peer_id:free_id.clone(),nonce:random_id(),capabilities:CAP_DURATION,..Default::default()}).await.unwrap();
+        let ec=read_control(&mut free).await.unwrap();assert_eq!(ec.kind,ENROLL_CHALLENGE);
+        send_control(&mut free,signed(RtcControl{kind:ENROLL_PROVE,peer_pk:ap.0.to_vec().into(),payload:payload.into(),..ec},&ask)).await.unwrap();
+        assert_eq!(read_control(&mut free).await.unwrap().kind,ENROLL_READY);
+        let mut known=connect(aid,CONTROLLER).await;
+        assert_eq!(read_control(&mut known).await.unwrap().kind,CHALLENGE);
+        assert!(timeout(Duration::from_secs(4),read_control(&mut blocked)).await.unwrap().is_err());
+        assert!(hub.pm.db.get_peer(blocked_id).await.unwrap().is_none());
+        assert!(hub.pm.db.get_peer(&free_id).await.unwrap().is_some());
+        drop(_held);
+        // Exhaust challenge admission; a new ID must fall back, but an existing
+        // canonical controller still follows the normal challenge without quota use.
+        {let mut budget=hub.enrollment_budget.lock().await;
+            for i in 0..32 {budget.allow(&format!("{}",1234570000+i),Instant::now());}
+        }
+        let mut exhausted=connect("1234569999",CONTROLLER).await;
+        assert!(timeout(Duration::from_secs(3),read_control(&mut exhausted)).await.unwrap().is_err());
+        let mut known=connect(aid,CONTROLLER).await;
+        assert_eq!(read_control(&mut known).await.unwrap().kind,CHALLENGE);
+        accept.abort();
+    }
+    #[test]
+    fn enrollment_budget_and_id_bounds() {
+        assert!(mobile_auto_id("1234567890"));
+        for id in ["87407796","0123456789","2000000000","19999999999","abcdefghij"] {assert!(!mobile_auto_id(id),"{id}");}
+        let mut b=EnrollmentBudget::default();let now=Instant::now();
+        assert!(b.allow("1234567890",now));assert!(!b.allow("1234567890",now));
+        for i in 1..16 {assert!(b.allow(&format!("{}",1234567890+i),now));}
+        assert!(!b.allow("1234567999",now));assert!(b.allow("1234567999",now+Duration::from_secs(61)));
+        let mut daily=EnrollmentBudget::default();
+        for period in 0..16 {
+            let at=now+Duration::from_secs(61*period);
+            for i in 0..16 {assert!(daily.allow(&format!("{}",1234567000+period*16+i),at));}
+        }
+        assert!(!daily.allow("1234569999",now+Duration::from_secs(1000)));
+        assert!(daily.allow("1234569999",now+Duration::from_secs(86401)));
+    }
     #[test]
     fn rtc_bind_never_uses_public_or_wildcard() {
         for v in ["", "0.0.0.0", "::", "8.8.8.8", "2001:4860:4860::8888"] {
@@ -1198,7 +1470,7 @@ mod tests {
                 vec![n;16].into(),pk.0.to_vec().into(),"127.0.0.1".into()).await,
                 hbb_common::rendezvous_proto::register_pk_response::Result::OK);
         }
-        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default()),enrollment_enabled:false,enrollment_budget:Mutex::new(EnrollmentBudget::default())});
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
         // Ephemeral test keys are never printed or put in production DB.
         let info=serde_json::json!({
@@ -1237,7 +1509,7 @@ mod tests {
                 vec![n;16].into(),pk.0.to_vec().into(),"127.0.0.1".into()).await,
                 hbb_common::rendezvous_proto::register_pk_response::Result::OK);
         }
-        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default()),enrollment_enabled:false,enrollment_budget:Mutex::new(EnrollmentBudget::default())});
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
         let copy=hub.clone();
         let accept=tokio::spawn(async move{
@@ -1383,7 +1655,7 @@ mod tests {
         }
         let pm=PeerMap::isolated_test_map(db_path).await.unwrap();
         assert!(pm.get_in_memory(id).await.is_none());
-        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default()),enrollment_enabled:false,enrollment_budget:Mutex::new(EnrollmentBudget::default())});
         assert!(hub.registered(id,CONTROLLED).await.is_err());
         assert_eq!(hub.registered(id,CONTROLLER).await.unwrap(),device_pk);
         assert!(hub.registered(id,CONTROLLED).await.is_err());
@@ -1458,7 +1730,7 @@ mod tests {
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let hub = Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let hub = Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default()),enrollment_enabled:false,enrollment_budget:Mutex::new(EnrollmentBudget::default())});
         let hub2=hub.clone();
         let accept=tokio::spawn(async move{
             for _ in 0..3 {
@@ -1640,7 +1912,7 @@ mod tests {
             p.pk=bpk.0.to_vec().into();
             p.last_reg_time=Instant::now();
         }
-        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default()),enrollment_enabled:false,enrollment_budget:Mutex::new(EnrollmentBudget::default())});
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr=listener.local_addr().unwrap();
         let hub2=hub.clone();
@@ -1718,7 +1990,7 @@ mod tests {
             p.pk=bpk.0.to_vec().into();
             p.last_reg_time=Instant::now();
         }
-        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default())});
+        let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default()),enrollment_enabled:false,enrollment_budget:Mutex::new(EnrollmentBudget::default())});
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr=listener.local_addr().unwrap();
         let hub2=hub.clone();

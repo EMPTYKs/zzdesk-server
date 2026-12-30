@@ -113,6 +113,24 @@ impl Database {
         .await?;
         Ok(row.map(|r| (r.guid, r.pk)))
     }
+    /// Controller-only enrollment: one canonical row, never rotate an identity or enable a disabled peer.
+    pub(crate) async fn enroll_rtc_mobile_controller(&self, id: &str, pk: &[u8]) -> ResultType<Vec<u8>> {
+        let mut conn = self.pool.get().await?;
+        let mut tx = conn.begin().await?;
+        let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
+        // Mobile native RegisterPk uses its persistent public key as UUID.
+        sqlx::query("insert into peer(guid, id, uuid, pk, info) values(?, ?, ?, ?, ?) on conflict(id) do nothing")
+            .bind(&guid).bind(id).bind(pk).bind(pk).bind("{}")
+            .execute(&mut tx).await?;
+        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as("select guid, uuid, pk from peer where id=? and (status is null or status <> 0)")
+            .bind(id).fetch_optional(&mut tx).await?;
+        let Some((canonical_guid, uuid, canonical_pk)) = row else {hbb_common::bail!("controller enrollment denied")};
+        if canonical_guid.is_empty() || uuid.as_slice()!=pk || canonical_pk.as_slice()!=pk {
+            hbb_common::bail!("controller enrollment identity conflict");
+        }
+        tx.commit().await?;
+        Ok(canonical_guid)
+    }
     pub async fn insert_peer(
         &self,
         id: &str,

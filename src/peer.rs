@@ -8,7 +8,7 @@ use hbb_common::{
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
-use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
+use std::{collections::HashMap, collections::HashSet, hash::{Hash,Hasher}, net::SocketAddr, sync::Arc, time::Instant};
 
 type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
 type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
@@ -66,13 +66,25 @@ pub(crate) type LockPeer = Arc<RwLock<Peer>>;
 pub(crate) struct PeerMap {
     map: Arc<RwLock<HashMap<String, LockPeer>>>,
     pub(crate) db: database::Database,
+    registration_locks: Arc<[Arc<Mutex<()>>;64]>,
+    pub(crate) controller_enrollment_enabled: bool,
 }
 
 impl PeerMap {
+    /// Only same-ID identity writers must serialize. Stripes keep bounded memory
+    /// without forcing unrelated native registrations through one global lock.
+    pub(crate) fn registration_lock(&self,id:&str)->Arc<Mutex<()>> {
+        let mut h=std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut h);
+        self.registration_locks[(h.finish() as usize)%self.registration_locks.len()].clone()
+    }
+
     #[cfg(test)]
     pub(crate) async fn isolated_test_map(path: &str) -> ResultType<Self> {
         Ok(Self {
             map: Default::default(),
+            registration_locks: Arc::new(std::array::from_fn(|_|Arc::new(Mutex::new(())))),
+            controller_enrollment_enabled: std::env::var("ZZDESK_RTC_CONTROLLER_ENROLL").as_deref()==Ok("1"),
             db: database::Database::new(path).await?,
         })
     }
@@ -94,6 +106,8 @@ impl PeerMap {
         log::info!("DB_URL={}", db);
         let pm = Self {
             map: Default::default(),
+            registration_locks: Arc::new(std::array::from_fn(|_|Arc::new(Mutex::new(())))),
+            controller_enrollment_enabled: std::env::var("ZZDESK_RTC_CONTROLLER_ENROLL").as_deref()==Ok("1"),
             db: database::Database::new(&db).await?,
         };
         Ok(pm)

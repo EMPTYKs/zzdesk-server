@@ -475,6 +475,15 @@ impl RendezvousServer {
                     } else if !self.check_ip_blocker(&ip, &id).await {
                         return send_rk_res(socket, addr, TOO_FREQUENT).await;
                     }
+                    // Only opt-in controller enrollment adds an identity-write barrier.
+                    // Never globally serialize native registration, or wait indefinitely
+                    // on a contended stripe. Existing native DB IO behavior is unchanged.
+                    let _registration = if self.pm.controller_enrollment_enabled {
+                        match tokio::time::timeout(Duration::from_secs(3),self.pm.registration_lock(&id).lock_owned()).await {
+                            Ok(guard)=>Some(guard),
+                            Err(_)=>return send_rk_res(socket,addr,TOO_FREQUENT).await,
+                        }
+                    } else {None};
                     let peer = self.pm.get_or(&id).await;
                     let (changed, ip_changed) = {
                         let peer = peer.read().await;
@@ -492,6 +501,7 @@ impl RendezvousServer {
                                         peer.pk,
                                     );
                                     drop(peer);
+                                    drop(_registration);
                                     return send_rk_res(socket, addr, UUID_MISMATCH).await;
                                 }
                             } else {
@@ -502,6 +512,7 @@ impl RendezvousServer {
                                     peer.uuid
                                 );
                                 drop(peer);
+                                drop(_registration);
                                 return send_rk_res(socket, addr, UUID_MISMATCH).await;
                             }
                             let ip_changed = peer.info.ip != ip;
@@ -515,6 +526,7 @@ impl RendezvousServer {
                     if req_pk.1.elapsed().as_secs() > 6 {
                         req_pk.0 = 0;
                     } else if req_pk.0 > 2 {
+                        drop(_registration);
                         return send_rk_res(socket, addr, TOO_FREQUENT).await;
                     }
                     req_pk.0 += 1;
@@ -542,6 +554,7 @@ impl RendezvousServer {
                     if changed {
                         self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
                     }
+                    drop(_registration);
                     let mut msg_out = RendezvousMessage::new();
                     msg_out.set_register_pk_response(RegisterPkResponse {
                         result: register_pk_response::Result::OK.into(),
