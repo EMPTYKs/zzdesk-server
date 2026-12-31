@@ -1,4 +1,5 @@
 use crate::peer::PeerMap;
+use crate::transport_diagnostics::{self as diag, Purpose, Reason, Stage, Trace};
 use hbb_common::{
     bail,
     bytes::Bytes,
@@ -269,6 +270,7 @@ fn identity_blob(id: &str, pk: &sign::PublicKey, sk: &sign::SecretKey) -> Result
 }
 #[derive(Clone)]
 struct Channel {
+    diag: Trace,
     id: String,
     role: u32,
     capabilities: u64,
@@ -280,6 +282,8 @@ struct Channel {
     last_ping: Option<Instant>,
 }
 struct Session {
+    diag: Trace,
+    diagnostic_purpose: Purpose,
     channel: [Bytes; 2],
     ids: [String; 2],
     seq: [u32; 2],
@@ -330,8 +334,9 @@ impl Ledger {
             ));
         }
     }
-    fn retire_session(&mut self,id:&Bytes)->Option<Session>{
+    fn retire_session(&mut self,id:&Bytes,reason:Reason)->Option<Session>{
         let session=self.sessions.remove(id)?;
+        session.diag.summary(session.diagnostic_purpose,reason,session.offer,session.answer,session.ice,session.quic_ready);
         if self.channels.contains_key(&session.channel[1]){
             let now=Instant::now();
             self.retired.retain(|_,old|old.expires>now);
@@ -374,7 +379,8 @@ impl Ledger {
         Ok(())
     }
     fn remove_session(&mut self, id: &Bytes, reason: &str, sk: &sign::SecretKey) {
-        if let Some(s) = self.retire_session(id) {
+        let diagnostic_reason=match reason {"expired"=>Reason::Expired,"queue closed"=>Reason::Queue,_=>Reason::Closed};
+        if let Some(s) = self.retire_session(id,diagnostic_reason) {
             for c in &s.channel {
                 self.error(c, id.clone(), reason, sk);
             }
@@ -584,9 +590,13 @@ impl Ledger {
             .tx
             .try_reserve()
             .map_err(|_| hbb_common::anyhow::anyhow!("target queue full"))?;
+        let trace=Trace::new();
+        let diagnostic_purpose=if initial {Purpose::InitialQuic} else if handover {Purpose::RtcHandover} else {Purpose::Rtc};
         self.sessions.insert(
             session,
             Session {
+                diag:trace.clone(),
+                diagnostic_purpose,
                 channel: [m.channel.clone(), other_ch],
                 ids: [c.id, other.id],
                 seq: [0, 0],
@@ -601,6 +611,7 @@ impl Ledger {
         );
         pa.send(a);
         pb.send(b);
+        trace.paired(diagnostic_purpose,&c.diag,&other.diag);
         Ok(())
     }
     fn signal(&mut self, m: &RtcControl, sk: &sign::SecretKey) -> ResultType<()> {
@@ -662,6 +673,19 @@ impl Ledger {
             }
             _ => bail!("bad kind"),
         }
+        let diagnostic_stage=match m.kind {
+            OFFER=>Some(Stage::OfferForwarded),
+            ANSWER=>Some(Stage::AnswerForwarded),
+            ICE if s.initial_quic=>match initial_quic::ice(&m.payload) {
+                Some(initial_quic::IceKind::Candidate) if s.ice[i]==1=>Some(Stage::CandidateFirst),
+                Some(initial_quic::IceKind::End)=>Some(Stage::CandidateEnd),
+                Some(initial_quic::IceKind::Ready)=>Some(Stage::PeerReadyMarker),
+                _=>None,
+            },
+            ICE if s.ice[i]==1=>Some(Stage::CandidateFirst),
+            _=>None,
+        };
+        let trace=s.diag.clone();let purpose=s.diagnostic_purpose;
         let dst = s.channel[1 - i].clone();
         s.seq[i] = s.seq[i]
             .checked_add(1)
@@ -677,8 +701,9 @@ impl Ledger {
             if i==1{return Ok(());}
             bail!("signal queue closed")
         }
+        if let Some(stage)=diagnostic_stage {trace.event(purpose,stage,m.role,Reason::None);}
         if m.kind == CLOSE {
-            self.retire_session(&session_id);
+            self.retire_session(&session_id,Reason::Cancelled);
         }
         Ok(())
     }
@@ -858,6 +883,20 @@ impl Hub {
     }
 
     async fn serve(self: Arc<Self>, stream: TcpStream) -> ResultType<()> {
+        // No trace is allocated before durable-key proof and identity recheck.
+        let mut phase=Stage::Handshake;
+        let mut authenticated=None;
+        let result=self.serve_inner(stream,&mut phase,&mut authenticated).await;
+        if let Err(e)=&result {
+            if let Some((trace,purpose,role))=authenticated {
+                if phase!=Stage::ChannelClosed{trace.event(purpose,Stage::AuthRejected,role,Reason::classify(e));}
+            }else{diag::unauth(phase,Reason::classify(e));}
+        }
+        result
+    }
+
+    async fn serve_inner(&self,stream:TcpStream,phase:&mut Stage,
+        authenticated:&mut Option<(Trace,Purpose,u32)>)->ResultType<()> {
         let cfg = tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME))
             .max_frame_size(Some(MAX_FRAME))
@@ -877,6 +916,7 @@ impl Hub {
             accept_hdr_async_with_config(stream, callback, Some(cfg)),
         )
         .await??;
+        *phase=Stage::Hello;
         let hello = read_control(&mut ws).await?;
         if hello.version != VERSION
             || hello.kind != HELLO
@@ -898,13 +938,17 @@ impl Hub {
         {
             bail!("invalid hello")
         }
+        *phase=Stage::Identity;
         let pk = match self.registered(&hello.peer_id,hello.role).await {
             Ok(pk)=>pk,
             Err(failure) if hello.role==CONTROLLER && self.enrollment_enabled && hello.capabilities & CAP_DURATION != 0 => {
                 // A disabled, inconsistent, or already-enrolled identity must never get a
                 // replacement challenge. enroll_mobile_controller requires absence of any row.
                 if self.pm.db.get_peer(&hello.peer_id).await?.is_some() {return Err(failure);}
+                *phase=Stage::EnrollmentReady;
                 self.enroll_mobile_controller(&mut ws,&hello).await?;
+                diag::legacy(Purpose::Registration,Stage::Registered,Reason::None);
+                *phase=Stage::Identity;
                 self.registered(&hello.peer_id,hello.role).await?
             }
             Err(failure)=>return Err(failure),
@@ -925,6 +969,7 @@ impl Hub {
             },
             &self.sk,
         );
+        *phase=Stage::Proof;
         send_control(&mut ws, challenge.clone()).await?;
         let prove = read_control(&mut ws).await?;
         let expected = RtcControl {
@@ -937,8 +982,12 @@ impl Hub {
         {
             bail!("proof rejected")
         }
+        let trace=Trace::new();
+        let purpose=if prove.capabilities&CAP_INITIAL_QUIC!=0{Purpose::InitialQuic}else{Purpose::Rtc};
+        *authenticated=Some((trace.clone(),purpose,prove.role));
         let (tx, mut rx) = mpsc::channel(64);
         let channel = Channel {
+            diag:trace.clone(),
             id: prove.peer_id.clone(),
             role: prove.role,
             capabilities: prove.capabilities,
@@ -957,8 +1006,11 @@ impl Hub {
         {
             bail!("channel unavailable")
         }
+        let mut close_reason=None;
+        *phase=Stage::ChannelClosed;
         let result=async{
             send_control(&mut ws,signed(RtcControl{kind:READY,..prove},&self.sk)).await?;
+            trace.event(purpose,Stage::ChannelReady,channel.role,Reason::None);
             let (mut writer,mut reader)=ws.split();
             let mut last=Instant::now();
             let mut tick=tokio::time::interval(Duration::from_secs(5));
@@ -967,7 +1019,11 @@ impl Hub {
                     biased;
                     _=channel.cancel.notified()=>break,
                     _=tick.tick()=>{
-                        if last.elapsed()>IDLE || self.registered(&channel.id,channel.role).await?!=channel.pk {break;}
+
+                        // Preserve existing short circuit: an expired idle deadline
+                        // does not perform another DB/identity read.
+                        if last.elapsed()>IDLE {close_reason=Some(Reason::Timeout);break;}
+                        if self.registered(&channel.id,channel.role).await?!=channel.pk {close_reason=Some(Reason::Identity);break;}
                         self.ledger.lock().await.cleanup(&self.sk);
                     }
                     msg=rx.recv()=>match msg{Some(msg)=>send_control(&mut writer,msg).await?,None=>break},
@@ -977,6 +1033,7 @@ impl Hub {
                             if m.channel!=ch||self.registered(&channel.id,channel.role).await?!=channel.pk {bail!("channel changed")}
                             last=Instant::now();
                             let sess=m.session.clone();
+                            let open=m.kind==OPEN;
                             let valid_target=if m.kind==OPEN {
                                 let registered=self.registered(&m.target_id,CONTROLLED).await.ok();
                                 let lock=self.ledger.lock().await;
@@ -984,7 +1041,9 @@ impl Hub {
                                     &&c.capabilities&CAP_INITIAL_QUIC==channel.capabilities&CAP_INITIAL_QUIC))
                             } else {true};
                             let result=if valid_target {self.ledger.lock().await.dispatch(m,&self.sk)}else{Err(hbb_common::anyhow::anyhow!("target unavailable"))};
-                            if result.is_err(){
+                            if let Err(e)=result{
+                                let reason=Reason::classify(&e);close_reason=Some(reason);
+                                trace.event(purpose,if open{Stage::OpenRejected}else{Stage::SignalRejected},channel.role,reason);
                                 send_control(&mut writer,signed(RtcControl{version:VERSION,kind:ERROR,channel:ch.clone(),peer_id:channel.id.clone(),role:channel.role,session:sess,reason:"rejected".into(),..Default::default()},&self.sk)).await?;
                                 break;
                             }
@@ -992,12 +1051,15 @@ impl Hub {
                         Some(Ok(Message::Ping(p)))=>{timeout(AUTH_TIMEOUT,writer.send(Message::Pong(p))).await??;},
                         Some(Ok(Message::Pong(_)))=>{},
                         Some(Ok(Message::Close(_)))|None=>break,
+                        Some(Err(e))=>{close_reason=Some(Reason::classify(&e.into()));bail!("rtc frame rejected");},
                         _=>bail!("rtc frame rejected")
                     }
                 }
             }
             Ok::<(),hbb_common::anyhow::Error>(())
         }.await;
+        let close_reason=close_reason.unwrap_or_else(||result.as_ref().err().map(Reason::classify).unwrap_or(Reason::Closed));
+        trace.event(purpose,Stage::ChannelClosed,channel.role,close_reason);
         self.ledger.lock().await.disconnect(&ch, &self.sk);
         result
     }
@@ -1019,8 +1081,10 @@ pub(crate) async fn start(listener: TcpListener, pm: PeerMap, sk: sign::SecretKe
                     let hub = hub.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(e) = hub.serve(stream).await {
-                            log::debug!("RTC control ended: {e}");
+                        if hub.serve(stream).await.is_err() {
+                            // Errors already classified in serve; never print raw
+                            // DB, WebSocket, authentication or payload errors.
+                            log::debug!("RTC control ended");
                         }
                     });
                 }
@@ -1294,7 +1358,7 @@ mod tests {
             assert!(ledger.register(
                 a.clone(),
                 Channel {
-                    id: "controller1".into(),
+                    diag:Trace::new(),id: "controller1".into(),
                     role: CONTROLLER,
                     capabilities: CAP,
                     pk: a_pk,
@@ -1309,7 +1373,7 @@ mod tests {
             assert!(ledger.register(
                 b.clone(),
                 Channel {
-                    id: "controlled1".into(),
+                    diag:Trace::new(),id: "controlled1".into(),
                     role: CONTROLLED,
                     capabilities: CAP,
                     pk: b_pk,
@@ -1406,9 +1470,9 @@ mod tests {
         let aq=random_id();let bq=random_id();
         let (at,mut ar)=mpsc::channel(32);let (bt,mut br)=mpsc::channel(32);
         let mut ca=p.ledger.channels.get(&p.a).unwrap().clone();
-        ca.capabilities=CAP|CAP_DURATION|CAP_INITIAL_QUIC;ca.tx=at;ca.cancel=Arc::new(Notify::new());ca.next=0;ca.opened=false;
+        ca.diag=Trace::new();ca.capabilities=CAP|CAP_DURATION|CAP_INITIAL_QUIC;ca.tx=at;ca.cancel=Arc::new(Notify::new());ca.next=0;ca.opened=false;
         let mut cb=p.ledger.channels.get(&p.b).unwrap().clone();
-        cb.capabilities=CAP|CAP_DURATION|CAP_INITIAL_QUIC;cb.tx=bt;cb.cancel=Arc::new(Notify::new());cb.next=0;cb.opened=false;
+        cb.diag=Trace::new();cb.capabilities=CAP|CAP_DURATION|CAP_INITIAL_QUIC;cb.tx=bt;cb.cancel=Arc::new(Notify::new());cb.next=0;cb.opened=false;
         assert!(p.ledger.register(aq.clone(),ca,&p.sk));
         assert!(p.ledger.register(bq.clone(),cb,&p.sk));
         assert!(p.ledger.channels.contains_key(&p.a)&&p.ledger.channels.contains_key(&p.b));
@@ -1511,9 +1575,10 @@ mod tests {
         }
         let hub=Arc::new(Hub{pm,sk:root_sk,ledger:Mutex::new(Ledger::default()),enrollment_enabled:false,enrollment_budget:Mutex::new(EnrollmentBudget::default())});
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
+        let capture=diag::Capture::start();
         let copy=hub.clone();
         let accept=tokio::spawn(async move{
-            for _ in 0..4{
+            for _ in 0..5{
                 let (sock,_)=listener.accept().await.unwrap();
                 let h=copy.clone();tokio::spawn(async move{let _=h.serve(sock).await;});
             }
@@ -1527,6 +1592,17 @@ mod tests {
             let ready=read_control(&mut ws).await.unwrap();assert_eq!(ready.kind,READY);assert!(verify(&ready,&root));
             (ws,prove.channel)
         };
+        // Registered identity name alone cannot allocate an authenticated trace:
+        // an actual wrong possession proof is rejected before channel admission.
+        let sock=TcpStream::connect(addr).await.unwrap();
+        let (mut impostor,_)=tokio_tungstenite::client_async(format!("ws://{addr}/ws/rtc"),sock).await.unwrap();
+        send_control(&mut impostor,RtcControl{version:VERSION,kind:HELLO,role:CONTROLLER,peer_id:aid.into(),nonce:random_id(),capabilities:CAP_DURATION,..Default::default()}).await.unwrap();
+        let challenge=read_control(&mut impostor).await.unwrap();
+        let (_,wrong_sk)=sign::gen_keypair();
+        send_control(&mut impostor,signed(RtcControl{kind:PROVE,..challenge},&wrong_sk)).await.unwrap();
+        assert!(timeout(Duration::from_secs(3),read_control(&mut impostor)).await.unwrap().is_err());
+        assert!(hub.ledger.lock().await.channels.is_empty());
+        assert!(!capture.snapshot().iter().any(|line|line.contains(" trace=")));
         let (mut b,bc)=join(bid,CONTROLLED,bsk.clone(),CAP_DURATION).await;
         let (mut bq,bqc)=join(bid,CONTROLLED,bsk.clone(),CAP_DURATION|CAP_INITIAL_QUIC).await;
         let (mut a,ac)=join(aid,CONTROLLER,ask.clone(),CAP_DURATION).await;
@@ -1542,11 +1618,51 @@ mod tests {
         assert_eq!(aqi.kind,INVITE);assert_eq!(aqi.session,bqi.session);assert_ne!(aqi.session,ai.session);
         assert_eq!(aqi.other_channel,bqc);
         assert_eq!(hub.ledger.lock().await.sessions.len(),2);
-        let close=signed(RtcControl{version:VERSION,kind:CLOSE,role:CONTROLLER,peer_id:aid.into(),target_id:bid.into(),channel:aqc.clone(),other_channel:bqc.clone(),session:aqi.session.clone(),..Default::default()},&ask);
+        let wire=|kind,role,seq,payload:Bytes|{
+            let (ch,other,peer,target,key)=if role==CONTROLLER{(&aqc,&bqc,aid,bid,&ask)}else{(&bqc,&aqc,bid,aid,&bsk)};
+            signed(RtcControl{version:VERSION,kind,role,seq,channel:ch.clone(),other_channel:other.clone(),peer_id:peer.into(),target_id:target.into(),session:aqi.session.clone(),payload,..Default::default()},key)
+        };
+        let hello=|role:u8|{
+            let mut h=b"ZZQH".to_vec();h.push(role);
+            for f in [b"secretUfrag".as_slice(),b"secretFixturePassword123456789".as_slice(),&[0x30;32]]{
+                h.extend((f.len() as u16).to_be_bytes());h.extend(f);
+            }
+            Bytes::from(h)
+        };
+        let candidate=Bytes::from_static(b"ZZQCabc 1 udp 100 93.184.216.34 32000 typ srflx");
+        send_control(&mut aq,wire(OFFER,CONTROLLER,0,hello(1))).await.unwrap();
+        assert_eq!(read_control(&mut bq).await.unwrap().kind,OFFER);
+        send_control(&mut bq,wire(ANSWER,CONTROLLED,0,hello(2))).await.unwrap();
+        assert_eq!(read_control(&mut aq).await.unwrap().kind,ANSWER);
+        for (seq,body) in [(1,candidate),(2,Bytes::from_static(b"ZZQE")),(3,Bytes::from_static(b"ZZQR"))]{
+            send_control(&mut aq,wire(ICE,CONTROLLER,seq,body.clone())).await.unwrap();
+            assert_eq!(read_control(&mut bq).await.unwrap().kind,ICE);
+            send_control(&mut bq,wire(ICE,CONTROLLED,seq,body)).await.unwrap();
+            assert_eq!(read_control(&mut aq).await.unwrap().kind,ICE);
+        }
+        let close=wire(CLOSE,CONTROLLER,4,Bytes::new());
         send_control(&mut aq,close).await.unwrap();let closed=read_control(&mut bq).await.unwrap();assert_eq!(closed.kind,CLOSE);
         assert!(hub.ledger.lock().await.sessions.contains_key(&ai.session));
         a.close(None).await.unwrap();b.close(None).await.unwrap();aq.close(None).await.unwrap();bq.close(None).await.unwrap();
         accept.await.unwrap();
+        let lines=capture.snapshot();
+        let scheduled:Vec<_>=lines.iter().filter(|l|l.contains("stage=Scheduled")).collect();
+        assert_eq!(scheduled.len(),2);
+        let initial=scheduled.iter().find(|l|l.contains("transport=InitialQuic")).unwrap();
+        let trace=initial.split_whitespace().find(|v|v.starts_with("trace=")).unwrap();
+        assert_eq!(trace.len(),6+32);
+        assert!(initial.contains("controller_trace=")&&initial.contains("controlled_trace="));
+        let pair:Vec<_>=lines.iter().filter(|l|l.split_whitespace().any(|v|v==trace)).collect();
+        for stage in ["OfferForwarded","AnswerForwarded","CandidateFirst","CandidateEnd","PeerReadyMarker","CoordinationClosed"]{
+            assert!(pair.iter().any(|l|l.contains(&format!("stage={stage}"))),"missing event {stage}");
+        }
+        assert!(pair.iter().any(|l|l.contains("candidate_counts=1:1 peer_ready_markers=true:true")));
+        for line in &lines {
+            if line.contains("trace="){assert!(line.contains("data_route_confirmed=false"));}
+            for secret in [aid,bid,"secretUfrag","secretFixturePassword123456789","93.184.216.34","127.0.0.1","32000 typ srflx"]{
+                assert!(!line.contains(secret),"diagnostic contains sensitive literal {secret}");
+            }
+        }
     }
     #[tokio::test]
     async fn controlled_reconnect_retires_old_generation_and_pending_session() {
@@ -1557,6 +1673,7 @@ mod tests {
         let replacement_id = random_id();
         let (tx, _rx) = mpsc::channel(64);
         let replacement = Channel {
+            diag:Trace::new(),
             tx,
             cancel: Arc::new(Notify::new()),
             next: 0,
@@ -1584,7 +1701,7 @@ mod tests {
         let mut receivers=Vec::new();
         for n in 0..MAX_INITIAL_CHANNELS {
             let (tx,rx)=mpsc::channel(1);receivers.push(rx);
-            let c=Channel{id:format!("initial-capacity-{n}"),capabilities:CAP|CAP_DURATION|CAP_INITIAL_QUIC,tx,
+            let c=Channel{diag:Trace::new(),id:format!("initial-capacity-{n}"),capabilities:CAP|CAP_DURATION|CAP_INITIAL_QUIC,tx,
                 cancel:Arc::new(Notify::new()),..template.clone()};
             assert!(p.ledger.register(random_id(),c,&p.sk));
         }
@@ -1593,7 +1710,7 @@ mod tests {
             cancel:Arc::new(Notify::new()),..template.clone()},&p.sk));
         for n in 2..MAX_CHANNELS {
             let (tx,rx)=mpsc::channel(1);receivers.push(rx);
-            assert!(p.ledger.register(random_id(),Channel{id:format!("legacy-capacity-{n}"),tx,
+            assert!(p.ledger.register(random_id(),Channel{diag:Trace::new(),id:format!("legacy-capacity-{n}"),tx,
                 cancel:Arc::new(Notify::new()),..template.clone()},&p.sk));
         }
         assert_eq!(p.ledger.channels.len(),MAX_CHANNELS+MAX_INITIAL_CHANNELS);
@@ -1603,7 +1720,7 @@ mod tests {
         // Even when every new-purpose pending slot is occupied, legacy OPEN
         // may use its original allowance. Synthetic slots never route data.
         for n in 0..MAX_INITIAL_SESSIONS {
-            p.ledger.sessions.insert(random_id(),Session{channel:[random_id(),random_id()],ids:[format!("a{n}"),format!("b{n}")],
+            p.ledger.sessions.insert(random_id(),Session{diag:Trace::new(),diagnostic_purpose:Purpose::InitialQuic,channel:[random_id(),random_id()],ids:[format!("a{n}"),format!("b{n}")],
                 seq:[0,0],ice:[0,0],offer:false,answer:false,initial_quic:true,quic_end:[false;2],quic_ready:[false;2],deadline:Instant::now()+SESSION_TTL});
         }
         let old=p.open();assert!(p.ledger.sessions.get(&old).is_some_and(|s|!s.initial_quic));
@@ -1617,7 +1734,7 @@ mod tests {
         while p.ledger.channels.len()<MAX_CHANNELS {
             let (tx,rx)=mpsc::channel(1);
             let template=p.ledger.channels.get(&p.b).unwrap().clone();
-            let ch=Channel{id:format!("isolated-capacity-{n}"),tx,
+            let ch=Channel{diag:Trace::new(),id:format!("isolated-capacity-{n}"),tx,
                 cancel:Arc::new(Notify::new()),..template};
             assert!(p.ledger.register(random_id(),ch,&p.sk));
             receivers.push(rx);
@@ -1625,7 +1742,7 @@ mod tests {
         }
         let (tx,_rx)=mpsc::channel(1);
         let old=p.ledger.channels.get(&p.b).unwrap().clone();
-        let new=Channel{tx,cancel:Arc::new(Notify::new()),..old};
+        let new=Channel{diag:Trace::new(),tx,cancel:Arc::new(Notify::new()),..old};
         assert!(!p.ledger.register(random_id(),
             Channel{id:"different-registered-peer".into(),..new.clone()},&p.sk));
         let id=random_id();

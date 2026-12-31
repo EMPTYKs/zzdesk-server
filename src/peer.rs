@@ -1,3 +1,4 @@
+use crate::transport_diagnostics::{self as diag,Purpose,Reason,Stage};
 use crate::common::*;
 use crate::database;
 use hbb_common::{
@@ -103,7 +104,7 @@ impl PeerMap {
             }
             db
         });
-        log::info!("DB_URL={}", db);
+        log::info!("Peer database configured (location redacted)");
         let pm = Self {
             map: Default::default(),
             registration_locks: Arc::new(std::array::from_fn(|_|Arc::new(Mutex::new(())))),
@@ -123,7 +124,7 @@ impl PeerMap {
         pk: Bytes,
         ip: String,
     ) -> register_pk_response::Result {
-        log::info!("update_pk {} {:?} {:?} {:?}", id, addr, uuid, pk);
+
         let (info_str, guid) = {
             let mut w = peer.write().await;
             w.socket_addr = addr;
@@ -138,8 +139,9 @@ impl PeerMap {
         };
         if guid.is_empty() {
             match self.db.insert_peer(&id, &uuid, &pk, &info_str).await {
-                Err(err) => {
-                    log::error!("db.insert_peer failed: {}", err);
+                Err(_) => {
+                    log::error!("Peer registry insert failed (details redacted)");
+                    diag::legacy(Purpose::Registration,Stage::RegistrationRejected,Reason::Other);
                     return register_pk_response::Result::SERVER_ERROR;
                 }
                 Ok(guid) => {
@@ -147,12 +149,14 @@ impl PeerMap {
                 }
             }
         } else {
-            if let Err(err) = self.db.update_pk(&guid, &id, &pk, &info_str).await {
-                log::error!("db.update_pk failed: {}", err);
+            if self.db.update_pk(&guid, &id, &pk, &info_str).await.is_err() {
+                log::error!("Peer registry update failed (details redacted)");
+                diag::legacy(Purpose::Registration,Stage::RegistrationRejected,Reason::Other);
                 return register_pk_response::Result::SERVER_ERROR;
             }
-            log::info!("pk updated instead of insert");
+
         }
+        diag::legacy(Purpose::Registration,Stage::Registered,Reason::None);
         register_pk_response::Result::OK
     }
 

@@ -1,3 +1,4 @@
+mod transport_diagnostics;
 use clap::App;
 mod common;
 mod relay_server;

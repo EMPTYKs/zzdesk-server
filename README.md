@@ -138,3 +138,8 @@ cargo test --locked
 ## 许可与反馈
 
 ZZDesk Server 采用 GNU Affero General Public License v3.0（AGPL-3.0），详见 [LICENSE](LICENSE)。问题反馈请提交至 [GitHub Issues](https://github.com/EMPTYKs/zzdesk-server/issues)，附上版本、部署方式及脱敏后的日志。
+
+
+## 诊断日志（1.0.4）
+
+[服务端日志规范与排查方法](docs/transport-diagnostics.md) · [1.0.4 更新说明](docs/CHANGELOG-1.0.4.md)

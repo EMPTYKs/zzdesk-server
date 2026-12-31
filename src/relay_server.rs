@@ -1,3 +1,4 @@
+use crate::transport_diagnostics::{self as diag,Purpose,Reason,Stage,Trace};
 use async_speed_limit::Limiter;
 use async_trait::async_trait;
 use hbb_common::{
@@ -425,13 +426,15 @@ async fn handle_connection(
     let reported = addr.ip().to_string();
     let listed = |list: &HashSet<String>| list.contains(&ip) || list.contains(&reported);
     if listed(&*BLOCKLIST.read().await) {
-        log::info!("{} blocked", ip);
+        diag::legacy(if ws{Purpose::RelayWs}else{Purpose::RelayTcp},Stage::RelayBlocked,Reason::Policy);
         return;
     }
     let key = key.to_owned();
     let limiter = limiter.clone();
     tokio::spawn(async move {
-        allow_err!(make_pair(stream, addr, &key, limiter, ws).await);
+        if let Err(e)=make_pair(stream, addr, &key, limiter, ws).await {
+            diag::legacy(if ws{Purpose::RelayWs}else{Purpose::RelayTcp},Stage::RelayClosed,Reason::classify(&e));
+        }
     });
 }
 
@@ -469,34 +472,34 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
                 if !key.is_empty() && rf.licence_key != key {
-                    log::warn!("Relay authentication failed from {} - invalid key", addr);
+                    diag::legacy(if stream.is_ws(){Purpose::RelayWs}else{Purpose::RelayTcp},Stage::AuthRejected,Reason::Authentication);
                     return;
                 }
                 if !rf.uuid.is_empty() {
                     let mut peers = PEERS.lock().await;
                     if let Some((_, mut peer)) = peers.remove(&rf.uuid) {
                         drop(peers);
-                        log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
+                        let transport=match (stream.is_ws(),peer.is_ws()){
+                            (false,false)=>Purpose::RelayTcp,(true,true)=>Purpose::RelayWs,_=>Purpose::RelayMixed};
+                        let trace=Trace::new();
+                        trace.event(transport,Stage::RelayPaired,0,Reason::None);
                         let id = format!("{}:{}", addr.ip(), addr.port());
                         USAGE.write().await.insert(id.clone(), Default::default());
                         if !stream.is_ws() && !peer.is_ws() {
                             peer.set_raw();
                             stream.set_raw();
-                            log::info!("Both are raw");
+
                         } else {
                             // A leg that stays framed now carries session data.
                             peer.set_max_packet_length(usize::MAX);
                             stream.set_max_packet_length(usize::MAX);
                         }
-                        if let Err(err) = relay(addr, &mut stream, &mut peer, limiter, id.clone()).await
-                        {
-                            log::info!("Relay of {} closed: {}", addr, err);
-                        } else {
-                            log::info!("Relay of {} closed", addr);
-                        }
+                        let result=relay(addr, &mut stream, &mut peer, limiter, id.clone()).await;
+                        let reason=result.as_ref().err().map(Reason::classify).unwrap_or(Reason::Closed);
+                        trace.event(transport,Stage::RelayClosed,0,reason);
                         USAGE.write().await.remove(&id);
                     } else {
-                        log::info!("New relay request {} from {}", rf.uuid, addr);
+                        diag::legacy(if stream.is_ws(){Purpose::RelayWs}else{Purpose::RelayTcp},Stage::RelayWait,Reason::None);
                         let generation = Arc::new(());
                         peers.insert(rf.uuid.clone(), (generation.clone(), Box::new(stream)));
                         drop(peers);
@@ -594,7 +597,7 @@ async fn relay(
         let n = tm.elapsed().as_millis() as usize;
         if n >= 1_000 {
             if listed(&*BLOCKLIST.read().await) {
-                log::info!("{} blocked", ip);
+                diag::legacy(Purpose::RelayMixed,Stage::RelayBlocked,Reason::Policy);
                 break;
             }
             blacked = listed(&*BLACKLIST.read().await);
@@ -614,12 +617,8 @@ async fn relay(
                 && total > elapsed * downgrade_threshold
             {
                 downgrade = true;
-                log::info!(
-                    "Downgrade {}, exceed downgrade threshold {}bit/ms in {}ms",
-                    id,
-                    downgrade_threshold,
-                    elapsed
-                );
+                // Fixed metadata; no address or relay lookup key.
+                diag::legacy(Purpose::RelayMixed,Stage::RelayDowngrade,Reason::Policy);
             }
         }
     }
@@ -679,6 +678,8 @@ mod tests {
     #[tokio::test]
     async fn websocket_pair_usage_ignores_untrusted_forwarding_headers() {
         use tungstenite::client::IntoClientRequest;
+        sodiumoxide::init().unwrap();
+        let capture=diag::Capture::start();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
         let uuid = "isolated-ws-header-identity-test".to_string();
@@ -729,8 +730,20 @@ mod tests {
         assert_eq!(got.into_data().as_ref(), b"ws-relay-test");
         drop(a);
         drop(b);
+        timeout(2_000,async{
+            while USAGE.read().await.contains_key(&id){tokio::time::sleep(Duration::from_millis(10)).await;}
+        }).await.unwrap();
         for task in server.await.unwrap() { task.abort(); }
-        USAGE.write().await.remove(&id);
+        let lines=capture.snapshot();
+        let pair=lines.iter().find(|l|l.contains("transport=RelayWs stage=RelayPaired")).unwrap();
+        let trace=pair.split_whitespace().find(|v|v.starts_with("trace=")).unwrap();
+        assert!(lines.iter().any(|l|l.contains("stage=RelayClosed")&&l.split_whitespace().any(|v|v==trace)));
+        assert!(lines.iter().filter(|l|l.contains("trace=")).all(|l|l.contains("data_route_confirmed=false")));
+        for line in &lines {
+            for secret in [uuid.as_str(),"ws-test-key","ws-relay-test","192.0.2.55","192.0.2.56","192.0.2.57","127.0.0.1"] {
+                assert!(!line.contains(secret),"relay diagnostic contained sensitive literal {secret}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -816,7 +829,7 @@ fn get_server_sk(key: &str) -> ResultType<String> {
     }
 
     if !key.is_empty() {
-        log::info!("Key: {}", key);
+        log::info!("Relay key configured (value redacted)");
     }
 
     Ok(key)

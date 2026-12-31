@@ -1,3 +1,4 @@
+use crate::transport_diagnostics::{self as diag,Purpose,Reason,Stage};
 use crate::common::*;
 use crate::peer::*;
 #[path = "udp_probe.rs"]
@@ -451,7 +452,7 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
                     // B registered
                     if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
-                        log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
+
                         self.update_addr(rp.id, addr, socket).await?;
                         if self.inner.serial > rp.serial {
                             let mut msg_out = RendezvousMessage::new();
@@ -492,25 +493,11 @@ impl RendezvousServer {
                         } else {
                             if peer.uuid == rk.uuid {
                                 if peer.info.ip != ip && peer.pk != rk.pk {
-                                    log::warn!(
-                                        "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
-                                        id,
-                                        ip,
-                                        rk.pk,
-                                        peer.info.ip,
-                                        peer.pk,
-                                    );
                                     drop(peer);
                                     drop(_registration);
                                     return send_rk_res(socket, addr, UUID_MISMATCH).await;
                                 }
                             } else {
-                                log::warn!(
-                                    "Peer {} uuid mismatch: {:?} vs {:?}",
-                                    id,
-                                    rk.uuid,
-                                    peer.uuid
-                                );
                                 drop(peer);
                                 drop(_registration);
                                 return send_rk_res(socket, addr, UUID_MISMATCH).await;
@@ -655,11 +642,8 @@ impl RendezvousServer {
                     return true;
                 }
                 Some(rendezvous_message::Union::RequestRelay(rf)) => {
-                    if let Err(err) = validate_relay_uuid(&rf.uuid) {
-                        log::warn!(
-                            "Drop RequestRelay from {addr}: {err} (length {})",
-                            rf.uuid.len()
-                        );
+                    if validate_relay_uuid(&rf.uuid).is_err() {
+                        diag::legacy(Purpose::NativeSignaling,Stage::AuthRejected,Reason::Malformed);
                         return false;
                     }
                     // there maybe several attempt, so sink can be none
@@ -670,16 +654,14 @@ impl RendezvousServer {
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_request_relay(relay_request_for_peer(rf, addr));
                         let peer_addr = peer.read().await.socket_addr;
-                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
-                    }
+                        let sent=self.tx.send(Data::Msg(msg_out.into(), peer_addr)).is_ok();
+                        diag::legacy(Purpose::NativeSignaling,Stage::RelayRequested,if sent{Reason::None}else{Reason::Queue});
+                    }else{diag::legacy(Purpose::NativeSignaling,Stage::RelayRequested,Reason::Unavailable);}
                     return true;
                 }
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
-                    if let Err(err) = validate_relay_response(&rr.uuid, &rr.relay_server) {
-                        log::warn!(
-                            "Drop RelayResponse from {addr}: {err} (length {})",
-                            rr.uuid.len()
-                        );
+                    if validate_relay_response(&rr.uuid, &rr.relay_server).is_err() {
+                        diag::legacy(Purpose::NativeSignaling,Stage::AuthRejected,Reason::Malformed);
                         return false;
                     }
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
@@ -699,7 +681,10 @@ impl RendezvousServer {
                         }
                     }
                     msg_out.set_relay_response(rr);
-                    allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
+                    match self.send_to_tcp_sync(msg_out, addr_b).await{
+                        Ok(())=>diag::legacy(Purpose::NativeSignaling,Stage::RelayResponse,Reason::None),
+                        Err(e)=>diag::legacy(Purpose::NativeSignaling,Stage::RelayResponse,Reason::classify(&e)),
+                    }
                 }
                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
                     if phs.udp_probe_token.is_empty() {
@@ -827,8 +812,9 @@ impl RendezvousServer {
         } else {
             (true, None)
         };
-        if let Some(old) = ip_change {
-            log::info!("IP change of {} from {} to {}", id, old, socket_addr);
+        if ip_change.is_some() {
+            // Network metadata is not a durable identity or a proof of route.
+            diag::legacy(Purpose::Registration,Stage::RegistrationAddressChanged,Reason::None);
         }
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_register_peer_response(RegisterPeerResponse {
@@ -847,12 +833,7 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         // punch hole sent from B, tell A that B is ready to be connected
         let addr_a = AddrMangle::decode(&phs.socket_addr);
-        log::debug!(
-            "{} punch hole response to {:?} from {:?}",
-            if socket.is_none() { "TCP" } else { "UDP" },
-            &addr_a,
-            &addr
-        );
+        diag::legacy(Purpose::NativeSignaling,Stage::NativeResponse,Reason::None);
         let mut msg_out = RendezvousMessage::new();
         let mut p = PunchHoleResponse {
             socket_addr: AddrMangle::encode(addr).into(),
@@ -881,12 +862,7 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         // relay local addrs of B to A
         let addr_a = AddrMangle::decode(&la.socket_addr);
-        log::debug!(
-            "{} local addrs response to {:?} from {:?}",
-            if socket.is_none() { "TCP" } else { "UDP" },
-            &addr_a,
-            &addr
-        );
+        diag::legacy(Purpose::NativeSignaling,Stage::NativeResponse,Reason::None);
         let mut msg_out = RendezvousMessage::new();
         let mut p = PunchHoleResponse {
             socket_addr: la.local_addr.clone(),
@@ -914,7 +890,7 @@ impl RendezvousServer {
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
         let mut ph = ph;
         if !key.is_empty() && ph.licence_key != key {
-            log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
+            diag::legacy(Purpose::NativeSignaling,Stage::AuthRejected,Reason::Authentication);
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
@@ -940,6 +916,7 @@ impl RendezvousServer {
                 (r.last_reg_time.elapsed().as_millis() as i64, r.socket_addr)
             };
             if elapsed >= REG_TIMEOUT {
+                diag::legacy(Purpose::NativeSignaling,Stage::NativeRequested,Reason::Unavailable);
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
                     failure: punch_hole_response::Failure::OFFLINE.into(),
@@ -985,24 +962,14 @@ impl RendezvousServer {
             // the original LocalAddr branch; mandatory relay still wins.
             let verified_ipv6 = mapping.as_ref().map(|(_, family)| *family == 6).unwrap_or(false);
             if same_intranet && !relay_required && !verified_ipv6 {
-                log::debug!(
-                    "Fetch local addr {:?} {:?} request from {:?}",
-                    id,
-                    peer_addr,
-                    addr
-                );
+                diag::legacy(Purpose::NativeSignaling,Stage::NativeRequested,Reason::None);
                 msg_out.set_fetch_local_addr(FetchLocalAddr {
                     socket_addr,
                     relay_server,
                     ..Default::default()
                 });
             } else {
-                log::debug!(
-                    "Punch hole {:?} {:?} request from {:?}",
-                    id,
-                    peer_addr,
-                    addr
-                );
+                diag::legacy(Purpose::NativeSignaling,Stage::NativeRequested,if relay_required{Reason::Policy}else{Reason::None});
                 // Do not trust ph.socket_addr_v6. A new IPv6-aware peer gets
                 // only the observed return-routable address. Keep udp_port=0
                 // for IPv6 so old controlled peers safely take the TCP path.
@@ -1034,6 +1001,7 @@ impl RendezvousServer {
             }
             Ok((msg_out, Some(peer_addr)))
         } else {
+            diag::legacy(Purpose::NativeSignaling,Stage::NativeRequested,Reason::Unavailable);
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
@@ -1401,7 +1369,7 @@ impl RendezvousServer {
     }
 
     async fn handle_listener(&self, stream: TcpStream, addr: SocketAddr, key: &str, ws: bool) {
-        log::debug!("Tcp connection from {:?}, ws: {}", addr, ws);
+
         let mut rs = self.clone();
         let key = key.to_owned();
         tokio::spawn(async move {
@@ -1455,7 +1423,7 @@ impl RendezvousServer {
         if sink.is_none() {
             self.tcp_punch.lock().await.remove(&try_into_v4(addr));
         }
-        log::debug!("Tcp connection from {:?} closed", addr);
+
         Ok(())
     }
 
@@ -1507,7 +1475,7 @@ impl RendezvousServer {
         }
 
         if !key.is_empty() {
-            log::info!("Key: {}", key);
+            log::info!("Rendezvous key configured (value redacted)");
         }
         Ok((key, out_sk))
     }
@@ -1602,6 +1570,8 @@ async fn send_rk_res(
     addr: SocketAddr,
     res: register_pk_response::Result,
 ) -> ResultType<()> {
+    let reason=match res {TOO_FREQUENT=>Reason::Capacity,UUID_MISMATCH=>Reason::Identity,_=>Reason::Other};
+    diag::legacy(Purpose::Registration,Stage::RegistrationRejected,reason);
     let mut msg_out = RendezvousMessage::new();
     msg_out.set_register_pk_response(RegisterPkResponse {
         result: res.into(),
