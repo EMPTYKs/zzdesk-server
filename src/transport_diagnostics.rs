@@ -4,7 +4,7 @@
 // Fixed enum, shared by HBBS and HBBr (independent processes).
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Purpose { Rtc, RtcHandover, InitialQuic, TcpReflect, RelayTcp, RelayWs, RelayMixed, Registration, NativeSignaling }
+pub(crate) enum Purpose { Rtc, RtcHandover, InitialQuic, RelayTcp, RelayWs, RelayMixed, Registration, NativeSignaling }
 use hbb_common::log;
 use sodiumoxide::randombytes;
 use std::{
@@ -37,18 +37,6 @@ pub(crate) enum Stage {
     CandidateEnd,
     PeerReadyMarker,
     CoordinationClosed,
-    GrantIssued,
-    NativeBegin,
-    ObservedChallenge,
-    SourceVerified,
-    PairObserved,
-    TicketSent,
-    ReflectorAck,
-    NativeFinished,
-    NativeRejected,
-    RuntimeRetired,
-    RuntimeExpired,
-    GrantWindowExpired,
     RelayPaired,
     RelayClosed,
     RelayDowngrade,
@@ -138,57 +126,6 @@ impl Reason {
             "closed" => Self::Closed,
             "RTC forbidden by current relay policy" => Self::Policy,
             "Timeout" => Self::Timeout,
-            "TCP reflection rejected (BadSignature)" => Self::Authentication,
-            "TCP QA identity not active" => Self::Identity,
-            "TCP QA canonical identity mismatch" => Self::Identity,
-            "TCP QA canonical cache mismatch" => Self::Identity,
-            "TCP peer identity changed" => Self::Identity,
-            "TCP QA role denied" => Self::Scope,
-            "TCP QA pair denied" => Self::Scope,
-            "TCP reflection rejected (BadScope)" => Self::Scope,
-            "TCP reflection rejected (BadAuthority)" => Self::Scope,
-            "bad TCP offer" => Self::Malformed,
-            "bad TCP answer" => Self::Malformed,
-            "bad TCP close" => Self::Malformed,
-            "TCP control envelope" => Self::Malformed,
-            "TCP BEGIN required" => Self::Malformed,
-            "TCP ACK required" => Self::Malformed,
-            "TCP PROVE required" => Self::Malformed,
-            "TCP reflection rejected (BadFrame)" => Self::Malformed,
-            "TCP reflection rejected (BadCapabilities)" => Self::Malformed,
-            "TCP reflection rejected (BadEndpoint)" => Self::Malformed,
-            "invalid TCP reflection purpose" => Self::Malformed,
-            "invalid TCP OPEN" => Self::Malformed,
-            "TCP observed tuple mismatch" => Self::Malformed,
-            "invalid TCP message kind" => Self::Malformed,
-            "TCP reflection rejected (Replay)" => Self::Replay,
-            "duplicate TCP offer" => Self::Replay,
-            "duplicate TCP answer" => Self::Replay,
-            "TCP reflection rejected (Busy)" => Self::Busy,
-            "TCP control capacity" => Self::Capacity,
-            "TCP native budget" => Self::Capacity,
-            "TCP reflection rejected (Capacity)" => Self::Capacity,
-            "TCP control absent" => Self::Unavailable,
-            "TCP grant absent" => Self::Unavailable,
-            "TCP control retired" => Self::Unavailable,
-            "TCP runtime unavailable" => Self::Unavailable,
-            "TCP runtime absent" => Self::Unavailable,
-            "TCP session absent" => Self::Unavailable,
-            "TCP reflection rejected (NoGrant)" => Self::Unavailable,
-            "TCP reflection rejected (NoChallenge)" => Self::Unavailable,
-            "TCP reflection rejected (NotReady)" => Self::Unavailable,
-            "TCP reflection rejected (Expired)" => Self::Expired,
-            "TCP offer queue" => Self::Queue,
-            "TCP answer queue" => Self::Queue,
-            "TCP grant queue" => Self::Queue,
-            "TCP native closed" => Self::Closed,
-            "TCP candidate closed or premature message" => Self::Closed,
-            "TCP closed" => Self::Closed,
-            "TCP reflection forbidden by relay policy" => Self::Policy,
-            "TCP pair deadline" => Self::Timeout,
-            "signed channel purpose mismatch" => Self::Scope,
-            "TCP reflection capability unavailable" => Self::Unavailable,
-            "wrong TCP purpose" => Self::Scope,
             _ => Self::Other,
         }
     }
@@ -317,15 +254,6 @@ impl Trace {
     pub(crate) fn event(&self, purpose: Purpose, stage: Stage, role: u32, reason: Reason) {
         if self.allow() {
             emit(self.line(purpose, stage, role, reason));
-        }
-    }
-    pub(crate) fn native_failure(&self, last_stage: Stage, role: u32, reason: Reason) {
-        if self.allow() {
-            emit(format!(
-                "{} last_stage={:?}",
-                self.line(Purpose::TcpReflect, Stage::NativeRejected, role, reason),
-                last_stage
-            ));
         }
     }
     pub(crate) fn paired(&self, purpose: Purpose, a: &Trace, b: &Trace) {

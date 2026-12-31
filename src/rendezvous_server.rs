@@ -5,14 +5,6 @@ use crate::peer::*;
 mod udp_probe;
 #[path = "rtc_control.rs"]
 mod rtc_control;
-#[path = "tcp_reflect_ledger.rs"]
-mod tcp_reflect_ledger;
-#[path = "tcp_reflect_sodium_adapter.rs"]
-mod tcp_reflect_sodium_adapter;
-#[path = "tcp_reflect_runtime.rs"]
-mod tcp_reflect_runtime;
-#[path = "tcp_native_budget.rs"]
-mod tcp_native_budget;
 use udp_probe::{Probes, Role as ProbeRole};
 use hbb_common::{
     allow_err, bail,
@@ -167,7 +159,6 @@ struct Inner {
 #[derive(Clone)]
 pub struct RendezvousServer {
     tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
-    tcp_reflect: Option<Arc<tcp_reflect_runtime::Runtime>>,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
@@ -223,7 +214,6 @@ impl RendezvousServer {
         };
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
-            tcp_reflect: None,
             pm,
             tx: tx.clone(),
             relay_servers: Default::default(),
@@ -304,15 +294,7 @@ impl RendezvousServer {
             )?;
             let rtc_listener = create_tcp_listener(Some(rtc_bind), rtc_port).await?;
             log::info!("Dedicated authenticated RTC control listener on {}",rtc_listener.local_addr()?);
-            // Explicit experiment-only policy; disabled by default. Reuses
-            // both existing listener objects, does not bind a new port.
-            if std::env::var("ZZDESK_TCP_REFLECT_EXPERIMENT").as_deref()==Ok("1"){
-                match tcp_reflect_runtime::Runtime::new(rs.pm.clone(),sk.clone()) {
-                    Ok(runtime)=>rs.tcp_reflect=Some(Arc::new(runtime)),
-                    Err(_)=>log::warn!("TCP QA mode/scope missing or invalid; CAP16 disabled (existing transports unchanged)"),
-                }
-            }
-            tokio::spawn(rtc_control::start(rtc_listener,rs.pm.clone(),sk,rs.tcp_reflect.clone()));
+            tokio::spawn(rtc_control::start(rtc_listener,rs.pm.clone(),sk));
         }
         let main_task = async move {
             loop {
@@ -1429,34 +1411,12 @@ impl RendezvousServer {
         } else {
             let mut framed = Framed::new(stream, BytesCodec::new());
             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
-            if self.tcp_reflect.is_none(){
-                let (a, mut b)=framed.split();
-                sink=Some(Sink::TcpStream(a));
-                while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
-                    if !self.handle_tcp(&bytes,&mut sink,addr,key,ws).await{break;}
-                }
-            }else{
-            // Only a FIRST native frame may select the experimental handler.
-            // Preserve legacy framed bytes and IO; no change to WSS, UDP or
-            // NAT secondary listener. Strict field31 decode occurs in runtime.
-            let first=match timeout(30_000,framed.next()).await{
-                Ok(Some(Ok(bytes)))=>bytes,
-                _=>return Ok(()),
-            };
-            if first.get(..2)==Some(&[0xfa,1][..]){
-                if let Some(tcp)=&self.tcp_reflect{
-                    return tcp.serve_native(framed,addr,&first).await;
-                }
-                return Ok(());
-            }
             let (a, mut b) = framed.split();
             sink = Some(Sink::TcpStream(a));
-            let keep=self.handle_tcp(&first,&mut sink,addr,key,false).await;
-            if keep {while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                     break;
                 }
-            }}
             }
         }
         if !ws { UDP_PROBES.lock().await.revoke(try_into_v4(addr)); }
