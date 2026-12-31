@@ -303,5 +303,8 @@ message RendezvousMessage {
     HttpProxyRequest http_proxy_request = 27;
     HttpProxyResponse http_proxy_response = 28;
     RtcControl rtc_control = 30;
+    // Explicitly negotiated native TCP reflection only, never RTC WSS.
+    // Old clients must never receive it absent the separately signed capability.
+    RtcControl tcp_reflect = 31;
   }
 }

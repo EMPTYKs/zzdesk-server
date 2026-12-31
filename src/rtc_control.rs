@@ -1,5 +1,7 @@
 use crate::peer::PeerMap;
-use crate::transport_diagnostics::{self as diag, Purpose, Reason, Stage, Trace};
+use crate::transport_diagnostics::{self as diag, Purpose as DiagPurpose, Reason, Stage, Trace};
+use super::tcp_reflect_ledger::{Purpose,CurrentAuthority,OpenPurpose,CAP_TCP_REFLECT,Id};
+use super::tcp_reflect_runtime::Runtime as TcpReflectRuntime;
 use hbb_common::{
     bail,
     bytes::Bytes,
@@ -49,6 +51,18 @@ const CAP_HANDOVER: u64 = 4;
 #[path="rtc_initial_quic.rs"]
 mod initial_quic;
 const CAP_INITIAL_QUIC:u64=initial_quic::CAP;
+
+
+const MAX_TCP_RETIRED_SESSIONS:usize=128;
+fn purpose_for_caps(caps:u64)->Purpose {
+    if caps&CAP_TCP_REFLECT!=0 {Purpose::TcpReflect}
+    else if caps&CAP_INITIAL_QUIC!=0 {Purpose::InitialQuic}else{Purpose::Rtc}
+}
+fn valid_tcp_signal(payload:&[u8],kind:u32)->bool{
+    payload.len()==68 && match kind {
+        OFFER=>payload.starts_with(b"ZZTO"),ANSWER=>payload.starts_with(b"ZZTA"),_=>false
+    } && payload[4..36]!=[0;32] && payload[36..68]!=[0;32]
+}
 const HANDOVER_MAGIC: &[u8; 4] = b"ZZL1";
 const HANDOVER_LEN: usize = 4 + 4 + 32;
 fn valid_hello_capabilities(caps: u64) -> bool {
@@ -171,7 +185,7 @@ fn verify(m: &RtcControl, pk: &sign::PublicKey) -> bool {
 fn random_id() -> Bytes {
     randombytes::randombytes(32).into()
 }
-fn valid_id(s: &str) -> bool {
+pub(super) fn valid_id(s: &str) -> bool {
     s.len() >= 6
         && s.len() <= 253
         && s.bytes()
@@ -283,14 +297,14 @@ struct Channel {
 }
 struct Session {
     diag: Trace,
-    diagnostic_purpose: Purpose,
+    diagnostic_purpose: DiagPurpose,
     channel: [Bytes; 2],
     ids: [String; 2],
     seq: [u32; 2],
     ice: [usize; 2],
     offer: bool,
     answer: bool,
-    initial_quic:bool,
+    purpose:Purpose,
     quic_end:[bool;2],
     quic_ready:[bool;2],
     deadline: Instant,
@@ -299,7 +313,7 @@ struct RetiredSession {
     channel: [Bytes; 2],
     ids: [String; 2],
     saw_offer: bool,
-    initial_quic:bool,
+    purpose:Purpose,
     expires: Instant,
     remaining: usize,
 }
@@ -308,6 +322,7 @@ struct Ledger {
     channels: HashMap<Bytes, Channel>,
     sessions: HashMap<Bytes, Session>,
     retired: HashMap<Bytes, RetiredSession>,
+    tcp_runtime: Option<Arc<TcpReflectRuntime>>,
 }
 struct Hub {
     sk: sign::SecretKey,
@@ -337,18 +352,21 @@ impl Ledger {
     fn retire_session(&mut self,id:&Bytes,reason:Reason)->Option<Session>{
         let session=self.sessions.remove(id)?;
         session.diag.summary(session.diagnostic_purpose,reason,session.offer,session.answer,session.ice,session.quic_ready);
+        if session.purpose==Purpose::TcpReflect {
+            if let Some(tcp)=&self.tcp_runtime{tcp.retire(id,reason);}
+        }
         if self.channels.contains_key(&session.channel[1]){
             let now=Instant::now();
             self.retired.retain(|_,old|old.expires>now);
-            let max=if session.initial_quic{MAX_INITIAL_RETIRED_SESSIONS}else{MAX_RETIRED_SESSIONS};
-            if self.retired.values().filter(|v|v.initial_quic==session.initial_quic).count()>=max{
-                if let Some(oldest)=self.retired.iter().filter(|(_,v)|v.initial_quic==session.initial_quic)
+            let max=match session.purpose{Purpose::InitialQuic=>MAX_INITIAL_RETIRED_SESSIONS,Purpose::TcpReflect=>MAX_TCP_RETIRED_SESSIONS,Purpose::Rtc=>MAX_RETIRED_SESSIONS};
+            if self.retired.values().filter(|v|v.purpose==session.purpose).count()>=max{
+                if let Some(oldest)=self.retired.iter().filter(|(_,v)|v.purpose==session.purpose)
                     .min_by_key(|(_,v)|v.expires).map(|(k,_)|k.clone()){
                     self.retired.remove(&oldest);
                 }
             }
             self.retired.insert(id.clone(),RetiredSession{
-                channel:session.channel.clone(),ids:session.ids.clone(),saw_offer:session.offer,initial_quic:session.initial_quic,
+                channel:session.channel.clone(),ids:session.ids.clone(),saw_offer:session.offer,purpose:session.purpose,
                 expires:now+SESSION_TTL,remaining:RETIRED_LATE_BUDGET,
             });
         }
@@ -367,10 +385,8 @@ impl Ledger {
             bail!("retired signal binding")
         }
         let valid=match m.kind{
-            ANSWER=>old.saw_offer && m.seq==0 && if old.initial_quic{initial_quic::hello(&m.payload,2)}else{valid_sdp(&m.payload,ANSWER)},
-            ICE=>old.saw_offer && m.seq>=1 && if old.initial_quic{
-                m.seq<=initial_quic::MAX_CANDIDATES as u32+2 && initial_quic::ice(&m.payload).is_some()
-            }else{m.seq<=MAX_CANDIDATES as u32 && valid_ice(&m.payload)},
+            ANSWER=>old.saw_offer && m.seq==0 && match old.purpose{Purpose::TcpReflect=>valid_tcp_signal(&m.payload,ANSWER),Purpose::InitialQuic=>initial_quic::hello(&m.payload,2),Purpose::Rtc=>valid_sdp(&m.payload,ANSWER)},
+            ICE=>old.saw_offer && m.seq>=1 && match old.purpose{Purpose::InitialQuic=>m.seq<=initial_quic::MAX_CANDIDATES as u32+2 && initial_quic::ice(&m.payload).is_some(),Purpose::Rtc=>m.seq<=MAX_CANDIDATES as u32 && valid_ice(&m.payload),Purpose::TcpReflect=>false},
             CLOSE=>m.seq<=MAX_CANDIDATES as u32+1 && m.payload.is_empty(),
             _=>false,
         };
@@ -387,6 +403,7 @@ impl Ledger {
         }
     }
     fn cleanup(&mut self, sk: &sign::SecretKey) {
+        if let Some(tcp)=&self.tcp_runtime{tcp.cleanup();}
         let now=Instant::now();
         self.retired.retain(|_,old|old.expires>now);
         let expired: Vec<_> = self
@@ -418,7 +435,7 @@ impl Ledger {
         }
         let duplicate = self.channels.iter()
             .find(|(_, old)| old.role == c.role && old.id == c.id
-                && old.capabilities&CAP_INITIAL_QUIC==c.capabilities&CAP_INITIAL_QUIC)
+                && purpose_for_caps(old.capabilities)==purpose_for_caps(c.capabilities))
             .map(|(id, old)| (id.clone(), old.pk, old.cancel.clone()));
         if let Some((old_ch, old_pk, cancel)) = duplicate {
             // Only a fresh possession-proven controlled listener of exactly
@@ -432,9 +449,10 @@ impl Ledger {
             self.disconnect(&old_ch, sk);
             cancel.notify_one(); // permit survives before the old task starts selecting
         } else {
-            let initial=c.capabilities&CAP_INITIAL_QUIC!=0;
-            let max=if initial{MAX_INITIAL_CHANNELS}else{MAX_CHANNELS};
-            if self.channels.values().filter(|old|(old.capabilities&CAP_INITIAL_QUIC!=0)==initial).count()>=max{return false;}
+            let purpose=purpose_for_caps(c.capabilities);
+            if purpose==Purpose::TcpReflect&&self.tcp_runtime.is_none(){return false;}
+            let max=match purpose{Purpose::Rtc=>MAX_CHANNELS,Purpose::InitialQuic=>MAX_INITIAL_CHANNELS,Purpose::TcpReflect=>self.tcp_runtime.as_ref().map_or(0,|r|r.channel_limit())};
+            if self.channels.values().filter(|old|purpose_for_caps(old.capabilities)==purpose).count()>=max{return false;}
         }
         self.channels.insert(ch, c);
         true
@@ -475,20 +493,22 @@ impl Ledger {
             bail!("invalid open")
         }
         let initial=initial_quic::purpose(&m.payload);
-        let max=if initial{MAX_INITIAL_SESSIONS}else{MAX_SESSIONS};
-        if self.sessions.values().filter(|s|s.initial_quic==initial).count() >= max
+        let tcp=m.payload.starts_with(b"ZZT1");
+        let purpose=if tcp {Purpose::TcpReflect}else if initial{Purpose::InitialQuic}else{Purpose::Rtc};
+        let max=match purpose{Purpose::Rtc=>MAX_SESSIONS,Purpose::InitialQuic=>MAX_INITIAL_SESSIONS,Purpose::TcpReflect=>self.tcp_runtime.as_ref().map_or(0,|r|r.session_limit())};
+        if self.sessions.values().filter(|s|s.purpose==purpose).count() >= max
             || self.sessions.values().any(|s| s.channel[0] == m.channel)
         {
             bail!("session capacity")
         }
         // Separate possession-proven signaling channel for QUIC means the
         // existing RTC listener remains independently eligible, not replaced.
-        if initial!=(c.capabilities&CAP_INITIAL_QUIC!=0){bail!("initial QUIC channel purpose mismatch");}
+        if purpose_for_caps(c.capabilities)!=purpose{bail!("signed channel purpose mismatch");}
         let Some((other_ch, other)) = self
             .channels
             .iter()
             .find(|(_, x)| x.role == CONTROLLED && x.id == m.target_id
-                && (x.capabilities&CAP_INITIAL_QUIC!=0)==initial)
+                && purpose_for_caps(x.capabilities)==purpose)
             .map(|(k, v)| (k.clone(), v.clone()))
         else {
             bail!("target unavailable")
@@ -506,7 +526,13 @@ impl Ledger {
         // secret. A controlled endpoint must independently look it up in its
         // live authorized-session registry before accepting a candidate.
         let handover = m.payload.starts_with(HANDOVER_MAGIC);
-        let requested = if initial{
+        let requested = if tcp{
+            let required=CAP_DURATION|CAP_TCP_REFLECT;
+            if self.tcp_runtime.is_none()||c.capabilities&other.capabilities&required!=required{
+                bail!("TCP reflection capability unavailable");
+            }
+            OpenPurpose::parse(&m.payload).map_err(|_|hbb_common::anyhow::anyhow!("invalid TCP reflection purpose"))?.requested_ms
+        }else if initial{
             let required=CAP_DURATION|CAP_INITIAL_QUIC;
             if c.capabilities&other.capabilities&required!=required{bail!("initial QUIC capability unavailable");}
             initial_quic::duration(&m.payload).ok_or_else(||hbb_common::anyhow::anyhow!("invalid initial QUIC duration"))?
@@ -541,7 +567,7 @@ impl Ledger {
             DEFAULT_ATTEMPT_MS
         };
         let duration_payload = |caps: u64| -> Bytes {
-            if handover || initial {
+            if handover || initial || tcp {
                 // Both peers have the same negotiated capability, duration
                 // and purpose; the canonical frame signs the complete payload.
                 m.payload.clone()
@@ -591,7 +617,16 @@ impl Ledger {
             .try_reserve()
             .map_err(|_| hbb_common::anyhow::anyhow!("target queue full"))?;
         let trace=Trace::new();
-        let diagnostic_purpose=if initial {Purpose::InitialQuic} else if handover {Purpose::RtcHandover} else {Purpose::Rtc};
+        let diagnostic_purpose=if tcp {DiagPurpose::TcpReflect} else if initial {DiagPurpose::InitialQuic} else if handover {DiagPurpose::RtcHandover} else {DiagPurpose::Rtc};
+        let deadline=Instant::now()+SESSION_TTL;
+        if tcp {
+            let op=OpenPurpose::parse(&m.payload).map_err(|_|hbb_common::anyhow::anyhow!("invalid TCP OPEN"))?;
+            let id32=|v:&[u8]|Id::try_from(v).map_err(|_|hbb_common::anyhow::anyhow!("TCP control id"));
+            let auth=CurrentAuthority{session:id32(&session)?,attempt:id32(&m.nonce)?,owner_hint:op.owner_hint,
+                channels:[id32(&m.channel)?,id32(&other_ch)?],ids:[c.id.clone(),other.id.clone()],
+                keys:[c.pk.0,other.pk.0],caps:[c.capabilities,other.capabilities],valid_until:deadline,enabled:true};
+            self.tcp_runtime.as_ref().ok_or_else(||hbb_common::anyhow::anyhow!("TCP runtime unavailable"))?.open(auth,&a,&b,trace.clone())?;
+        }
         self.sessions.insert(
             session,
             Session {
@@ -603,10 +638,10 @@ impl Ledger {
                 ice: [0, 0],
                 offer: false,
                 answer: false,
-                initial_quic:initial,
+                purpose,
                 quic_end:[false;2],
                 quic_ready:[false;2],
-                deadline: Instant::now() + SESSION_TTL,
+                deadline,
             },
         );
         pa.send(a);
@@ -639,22 +674,23 @@ impl Ledger {
         {
             bail!("signal binding")
         }
+        if s.purpose==Purpose::TcpReflect{return self.signal_tcp(m,sk);}
         match m.kind {
             OFFER => {
-                if i != 0 || s.offer || !(if s.initial_quic{initial_quic::hello(&m.payload,1)}else{valid_sdp(&m.payload,OFFER)}) {
+                if i != 0 || s.offer || !(if s.purpose==Purpose::InitialQuic{initial_quic::hello(&m.payload,1)}else{valid_sdp(&m.payload,OFFER)}) {
                     bail!("bad offer")
                 }
                 s.offer = true
             }
             ANSWER => {
-                if i != 1 || !s.offer || s.answer || !(if s.initial_quic{initial_quic::hello(&m.payload,2)}else{valid_sdp(&m.payload,ANSWER)}) {
+                if i != 1 || !s.offer || s.answer || !(if s.purpose==Purpose::InitialQuic{initial_quic::hello(&m.payload,2)}else{valid_sdp(&m.payload,ANSWER)}) {
                     bail!("bad answer")
                 }
                 s.answer = true
             }
             ICE => {
                 if !s.offer || (i==1&&!s.answer){bail!("bad ice");}
-                if s.initial_quic {
+                if s.purpose==Purpose::InitialQuic {
                     match initial_quic::ice(&m.payload) {
                         Some(initial_quic::IceKind::Candidate) if !s.quic_end[i] && s.ice[i]<initial_quic::MAX_CANDIDATES=>{s.ice[i]+=1;}
                         Some(initial_quic::IceKind::End) if !s.quic_end[i]=>{s.quic_end[i]=true;}
@@ -676,7 +712,7 @@ impl Ledger {
         let diagnostic_stage=match m.kind {
             OFFER=>Some(Stage::OfferForwarded),
             ANSWER=>Some(Stage::AnswerForwarded),
-            ICE if s.initial_quic=>match initial_quic::ice(&m.payload) {
+            ICE if s.purpose==Purpose::InitialQuic=>match initial_quic::ice(&m.payload) {
                 Some(initial_quic::IceKind::Candidate) if s.ice[i]==1=>Some(Stage::CandidateFirst),
                 Some(initial_quic::IceKind::End)=>Some(Stage::CandidateEnd),
                 Some(initial_quic::IceKind::Ready)=>Some(Stage::PeerReadyMarker),
@@ -704,6 +740,47 @@ impl Ledger {
         if let Some(stage)=diagnostic_stage {trace.event(purpose,stage,m.role,Reason::None);}
         if m.kind == CLOSE {
             self.retire_session(&session_id,Reason::Cancelled);
+        }
+        Ok(())
+    }
+    // Called after existing signal binding and signed identity checks.
+    // Reserve all outgoing queue slots before changing the TCP grant state.
+    fn signal_tcp(&mut self,m:&RtcControl,sk:&sign::SecretKey)->ResultType<()>{
+        let runtime=self.tcp_runtime.clone().ok_or_else(||hbb_common::anyhow::anyhow!("TCP runtime absent"))?;
+        let id=m.session.clone();
+        let s=self.sessions.get_mut(&id).ok_or_else(||hbb_common::anyhow::anyhow!("TCP session absent"))?;
+        if s.purpose!=Purpose::TcpReflect{bail!("wrong TCP purpose");}
+        let i=if m.role==CONTROLLER{0}else{1};
+        let c=self.channels.get(&s.channel[0]).cloned().ok_or_else(||hbb_common::anyhow::anyhow!("TCP controller absent"))?;
+        let d=self.channels.get(&s.channel[1]).cloned().ok_or_else(||hbb_common::anyhow::anyhow!("TCP controlled absent"))?;
+        match m.kind{
+            OFFER=>{
+                if i!=0||s.offer||!valid_tcp_signal(&m.payload,OFFER){bail!("bad TCP offer");}
+                let slot=d.tx.try_reserve().map_err(|_|hbb_common::anyhow::anyhow!("TCP offer queue"))?;
+                runtime.offer(m)?;s.offer=true;s.seq[0]=1;
+                slot.send(m.clone());
+                s.diag.event(DiagPurpose::TcpReflect,Stage::OfferForwarded,m.role,Reason::None);
+            }
+            ANSWER=>{
+                if i!=1||!s.offer||s.answer||!valid_tcp_signal(&m.payload,ANSWER){bail!("bad TCP answer");}
+                let answer_slot=c.tx.try_reserve().map_err(|_|hbb_common::anyhow::anyhow!("TCP answer queue"))?;
+                let a=c.tx.try_reserve().map_err(|_|hbb_common::anyhow::anyhow!("TCP grant queue"))?;
+                let b=d.tx.try_reserve().map_err(|_|hbb_common::anyhow::anyhow!("TCP grant queue"))?;
+                let [ga,gb]=runtime.answer(m)?;
+                s.answer=true;s.seq[1]=1;
+                answer_slot.send(m.clone());a.send(ga);b.send(gb);
+                s.diag.event(DiagPurpose::TcpReflect,Stage::AnswerForwarded,m.role,Reason::None);
+                s.diag.event(DiagPurpose::TcpReflect,Stage::GrantIssued,0,Reason::None);
+            }
+            CLOSE=>{
+                if !m.payload.is_empty(){bail!("bad TCP close");}
+                let dst=if i==0{&d.tx}else{&c.tx};
+                let sent=dst.try_send(m.clone()).is_ok();
+                self.retire_session(&id,Reason::Cancelled);
+                // Existing independent application route remains unaffected.
+                if !sent{self.error(&m.channel,id,"TCP closed",sk);}
+            }
+            _=>bail!("invalid TCP message kind"),
         }
         Ok(())
     }
@@ -783,23 +860,29 @@ fn parse_control(bytes: &[u8]) -> ResultType<RtcControl> {
 }
 async fn read_control(ws: &mut Ws) -> ResultType<RtcControl> {
     match timeout(AUTH_TIMEOUT, ws.next()).await? {
-        Some(Ok(Message::Binary(b))) => parse_control(&b),
+        Some(Ok(Message::Binary(b))) => {
+            let m=parse_control(&b)?;
+            if m.capabilities&CAP_TCP_REFLECT!=0 {
+                super::tcp_reflect_ledger::single_control_payload(&b,super::tcp_reflect_ledger::RTC_UNION_FIELD)
+                    .map_err(|_|hbb_common::anyhow::anyhow!("TCP control envelope"))?;
+            }
+            Ok(m)
+        },
         _ => bail!("rtc control expected"),
     }
 }
-impl Hub {
-    async fn registered(&self, id: &str, role: u32) -> ResultType<sign::PublicKey> {
+pub(super) async fn registered_identity(pm:&PeerMap,id:&str,role:u32)->ResultType<sign::PublicKey>{
         match role {
             CONTROLLER => {
                 // A controlling-only device need not run native incoming
                 // sharing. Read only its existing canonical GUID/public key
                 // without populating the native peer map or marking it online.
                 // Reject any stale/inconsistent in-memory enrollment.
-                let Some((guid, pk)) = self.pm.db.rtc_controller_identity(id).await? else {
+                let Some((guid, pk)) = pm.db.rtc_controller_identity(id).await? else {
                     bail!("controller not enrolled");
                 };
                 if guid.is_empty() { bail!("controller not enrolled"); }
-                if let Some(cached) = self.pm.get_in_memory(id).await {
+                if let Some(cached) = pm.get_in_memory(id).await {
                     let cached = cached.read().await;
                     if cached.guid != guid || cached.pk.as_ref() != pk.as_slice() {
                         bail!("controller enrollment inconsistent");
@@ -810,7 +893,7 @@ impl Hub {
             }
             CONTROLLED => {
                 // A controlled listener must still have fresh native registration.
-                let Some(peer) = self.pm.get_in_memory(id).await else {
+                let Some(peer) = pm.get_in_memory(id).await else {
                     bail!("peer not online");
                 };
                 let peer = peer.read().await;
@@ -823,6 +906,8 @@ impl Hub {
             _ => bail!("invalid RTC identity role"),
         }
     }
+impl Hub {
+    async fn registered(&self,id:&str,role:u32)->ResultType<sign::PublicKey>{registered_identity(&self.pm,id,role).await}
     /// Enrollment is opt-in and only accepts unused random-mobile identity IDs. It cannot
     /// modify an existing registration, control a device, or occupy an RTC channel.
     async fn enroll_mobile_controller(&self, ws: &mut Ws, hello: &RtcControl) -> ResultType<()> {
@@ -896,7 +981,7 @@ impl Hub {
     }
 
     async fn serve_inner(&self,stream:TcpStream,phase:&mut Stage,
-        authenticated:&mut Option<(Trace,Purpose,u32)>)->ResultType<()> {
+        authenticated:&mut Option<(Trace,DiagPurpose,u32)>)->ResultType<()> {
         let cfg = tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME))
             .max_frame_size(Some(MAX_FRAME))
@@ -931,7 +1016,7 @@ impl Hub {
             || !hello.payload.is_empty()
             || !hello.signature.is_empty()
             || !hello.peer_pk.is_empty()
-            || !valid_hello_capabilities(hello.capabilities)
+            || Purpose::from_hello(hello.capabilities,self.ledger.lock().await.tcp_runtime.is_some()).is_err()
             || !hello.reason.is_empty()
             || !hello.other_channel.is_empty()
             || !hello.signed_id_pk.is_empty()
@@ -939,20 +1024,25 @@ impl Hub {
             bail!("invalid hello")
         }
         *phase=Stage::Identity;
+        let tcp_scope=if purpose_for_caps(hello.capabilities)==Purpose::TcpReflect {
+            self.ledger.lock().await.tcp_runtime.clone()
+        }else{None};
+        if let Some(runtime)=&tcp_scope{runtime.ensure_id_role(&hello.peer_id,hello.role)?;}
         let pk = match self.registered(&hello.peer_id,hello.role).await {
             Ok(pk)=>pk,
-            Err(failure) if hello.role==CONTROLLER && self.enrollment_enabled && hello.capabilities & CAP_DURATION != 0 => {
+            Err(failure) if hello.role==CONTROLLER && self.enrollment_enabled && hello.capabilities & CAP_DURATION != 0 && tcp_scope.as_ref().map_or(true,|r|r.fixture_unscoped()) => {
                 // A disabled, inconsistent, or already-enrolled identity must never get a
                 // replacement challenge. enroll_mobile_controller requires absence of any row.
                 if self.pm.db.get_peer(&hello.peer_id).await?.is_some() {return Err(failure);}
                 *phase=Stage::EnrollmentReady;
                 self.enroll_mobile_controller(&mut ws,&hello).await?;
-                diag::legacy(Purpose::Registration,Stage::Registered,Reason::None);
+                diag::legacy(DiagPurpose::Registration,Stage::Registered,Reason::None);
                 *phase=Stage::Identity;
                 self.registered(&hello.peer_id,hello.role).await?
             }
             Err(failure)=>return Err(failure),
         };
+        if let Some(runtime)=&tcp_scope{runtime.ensure_role(&hello.peer_id,&pk,hello.role).await?;}
         let ch = random_id();
         let challenge = signed(
             RtcControl {
@@ -982,8 +1072,9 @@ impl Hub {
         {
             bail!("proof rejected")
         }
+        if let Some(runtime)=&tcp_scope{runtime.ensure_role(&prove.peer_id,&pk,prove.role).await?;}
         let trace=Trace::new();
-        let purpose=if prove.capabilities&CAP_INITIAL_QUIC!=0{Purpose::InitialQuic}else{Purpose::Rtc};
+        let purpose=if prove.capabilities&CAP_TCP_REFLECT!=0{DiagPurpose::TcpReflect}else if prove.capabilities&CAP_INITIAL_QUIC!=0{DiagPurpose::InitialQuic}else{DiagPurpose::Rtc};
         *authenticated=Some((trace.clone(),purpose,prove.role));
         let (tx, mut rx) = mpsc::channel(64);
         let channel = Channel {
@@ -1024,21 +1115,30 @@ impl Hub {
                         // does not perform another DB/identity read.
                         if last.elapsed()>IDLE {close_reason=Some(Reason::Timeout);break;}
                         if self.registered(&channel.id,channel.role).await?!=channel.pk {close_reason=Some(Reason::Identity);break;}
+                        if let Some(runtime)=&tcp_scope{runtime.ensure_role(&channel.id,&channel.pk,channel.role).await?;}
                         self.ledger.lock().await.cleanup(&self.sk);
                     }
                     msg=rx.recv()=>match msg{Some(msg)=>send_control(&mut writer,msg).await?,None=>break},
                     incoming=reader.next()=>match incoming{
                         Some(Ok(Message::Binary(b)))=>{
                             let m=parse_control(&b)?;
+                            if purpose_for_caps(channel.capabilities)==Purpose::TcpReflect {
+                                super::tcp_reflect_ledger::single_control_payload(&b,super::tcp_reflect_ledger::RTC_UNION_FIELD)
+                                    .map_err(|_|hbb_common::anyhow::anyhow!("TCP control envelope"))?;
+                            }
                             if m.channel!=ch||self.registered(&channel.id,channel.role).await?!=channel.pk {bail!("channel changed")}
+                            if let Some(runtime)=&tcp_scope{runtime.ensure_role(&channel.id,&channel.pk,channel.role).await?;}
                             last=Instant::now();
                             let sess=m.session.clone();
                             let open=m.kind==OPEN;
                             let valid_target=if m.kind==OPEN {
-                                let registered=self.registered(&m.target_id,CONTROLLED).await.ok();
+                                let mut registered=self.registered(&m.target_id,CONTROLLED).await.ok();
+                                if let (Some(runtime),Some(pk))=(&tcp_scope,registered.as_ref()) {
+                                    if runtime.ensure_role(&m.target_id,pk,CONTROLLED).await.is_err(){registered=None;}
+                                }
                                 let lock=self.ledger.lock().await;
                                 registered.map_or(false,|pk|lock.channels.values().any(|c|c.role==CONTROLLED&&c.id==m.target_id&&c.pk==pk
-                                    &&c.capabilities&CAP_INITIAL_QUIC==channel.capabilities&CAP_INITIAL_QUIC))
+                                    &&purpose_for_caps(c.capabilities)==purpose_for_caps(channel.capabilities)))
                             } else {true};
                             let result=if valid_target {self.ledger.lock().await.dispatch(m,&self.sk)}else{Err(hbb_common::anyhow::anyhow!("target unavailable"))};
                             if let Err(e)=result{
@@ -1064,16 +1164,17 @@ impl Hub {
         result
     }
 }
-pub(crate) async fn start(listener: TcpListener, pm: PeerMap, sk: sign::SecretKey) {
+pub(crate) async fn start(listener: TcpListener, pm: PeerMap, sk: sign::SecretKey,tcp_runtime:Option<Arc<TcpReflectRuntime>>) {
+    let extra=tcp_runtime.as_ref().map_or(0,|r|r.channel_limit());
     let enrollment_enabled=pm.controller_enrollment_enabled;
     let hub = Arc::new(Hub {
         pm,
         sk,
-        ledger: Mutex::new(Ledger::default()),
+        ledger: Mutex::new(Ledger{tcp_runtime,..Default::default()}),
         enrollment_enabled,
         enrollment_budget: Mutex::new(EnrollmentBudget::default()),
     });
-    let permits = Arc::new(Semaphore::new(MAX_CHANNELS + MAX_INITIAL_CHANNELS + MAX_HANDSHAKES));
+    let permits = Arc::new(Semaphore::new(MAX_CHANNELS + MAX_INITIAL_CHANNELS + MAX_HANDSHAKES + extra));
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
@@ -1267,6 +1368,7 @@ mod tests {
         assert!(!daily.allow("1234569999",now+Duration::from_secs(1000)));
         assert!(daily.allow("1234569999",now+Duration::from_secs(86401)));
     }
+
     #[test]
     fn rtc_bind_never_uses_public_or_wildcard() {
         for v in ["", "0.0.0.0", "::", "8.8.8.8", "2001:4860:4860::8888"] {
@@ -1720,10 +1822,10 @@ mod tests {
         // Even when every new-purpose pending slot is occupied, legacy OPEN
         // may use its original allowance. Synthetic slots never route data.
         for n in 0..MAX_INITIAL_SESSIONS {
-            p.ledger.sessions.insert(random_id(),Session{diag:Trace::new(),diagnostic_purpose:Purpose::InitialQuic,channel:[random_id(),random_id()],ids:[format!("a{n}"),format!("b{n}")],
-                seq:[0,0],ice:[0,0],offer:false,answer:false,initial_quic:true,quic_end:[false;2],quic_ready:[false;2],deadline:Instant::now()+SESSION_TTL});
+            p.ledger.sessions.insert(random_id(),Session{diag:Trace::new(),diagnostic_purpose:DiagPurpose::InitialQuic,channel:[random_id(),random_id()],ids:[format!("a{n}"),format!("b{n}")],
+                seq:[0,0],ice:[0,0],offer:false,answer:false,purpose:Purpose::InitialQuic,quic_end:[false;2],quic_ready:[false;2],deadline:Instant::now()+SESSION_TTL});
         }
-        let old=p.open();assert!(p.ledger.sessions.get(&old).is_some_and(|s|!s.initial_quic));
+        let old=p.open();assert!(p.ledger.sessions.get(&old).is_some_and(|s|s.purpose==Purpose::Rtc));
         assert_eq!(p.ledger.sessions.len(),MAX_INITIAL_SESSIONS+1);
     }
     #[test]
@@ -2349,3 +2451,7 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+#[path="tcp_reflect_integration_tests.rs"]
+mod tcp_reflect_integration_tests;
